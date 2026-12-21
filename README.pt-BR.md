@@ -135,3 +135,7 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 As traduções ficam em `src/i18n.rs`. O texto em inglês é a chave, e um teste falha se algum `tr!("…")` não tiver a versão pt-BR.
+
+## Licença
+
+[MIT](LICENSE)

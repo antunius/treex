@@ -135,3 +135,7 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 Translations live in `src/i18n.rs`. The English text is the key, and a test fails if any `tr!("…")` string is missing its pt-BR entry.
+
+## License
+
+[MIT](LICENSE)
