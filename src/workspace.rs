@@ -1,0 +1,123 @@
+//! The two-pane layout: TUI on the left, a "slot" on the right that shows one
+//! worktree pane at a time. Worktree panes live in hidden background windows and
+//! are swapped into the slot, so their processes keep running while not shown.
+
+use crate::tmux::{Kind, Pane, Tmux};
+use anyhow::{Context, Result};
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    pub tmux: Tmux,
+    pub session: String,
+    pub tui_pane: String,
+    pub sidebar_width: u16,
+    pub claude_cmd: String,
+}
+
+impl Workspace {
+    /// Rebuild a Workspace from any pane of a treex session (used by `--toggle-shell`).
+    pub fn from_pane(tmux: Tmux, pane: &str, sidebar_width: u16, claude_cmd: String) -> Result<Self> {
+        let session = tmux.session_of(pane)?;
+        let tui_pane = tmux
+            .list_panes(&session)?
+            .into_iter()
+            .find(|p| p.kind == Some(Kind::Tui))
+            .map(|p| p.id)
+            .context("pane da lista (tui) não encontrado na sessão")?;
+        Ok(Self { tmux, session, tui_pane, sidebar_width, claude_cmd })
+    }
+
+    /// The pane currently in the right-hand slot, if any.
+    pub fn slot(&self) -> Result<Option<Pane>> {
+        Ok(self
+            .tmux
+            .window_panes(&self.tui_pane)?
+            .into_iter()
+            .find(|p| p.id != self.tui_pane))
+    }
+
+    pub fn panes(&self) -> Result<Vec<Pane>> {
+        self.tmux.list_panes(&self.session)
+    }
+
+    pub fn find_pane(&self, path: &Path, kind: Kind) -> Result<Option<Pane>> {
+        Ok(self
+            .panes()?
+            .into_iter()
+            .find(|p| p.kind == Some(kind) && p.wt_path.as_deref() == Some(path)))
+    }
+
+    fn command_for(&self, kind: Kind) -> Option<String> {
+        match kind {
+            // When claude exits, keep a login shell in the pane instead of closing it.
+            Kind::Claude => Some(format!("{}; exec \"${{SHELL:-/bin/zsh}}\" -l", self.claude_cmd)),
+            _ => None,
+        }
+    }
+
+    /// Return the pane for (worktree, kind), starting it in the background if needed.
+    pub fn ensure_pane(&self, path: &Path, name: &str, kind: Kind) -> Result<String> {
+        if let Some(p) = self.find_pane(path, kind)? {
+            return Ok(p.id);
+        }
+        let cmd = self.command_for(kind);
+        let id = self.tmux.new_background_pane(&self.session, path, cmd.as_deref())?;
+        self.tmux.set_pane_option(&id, "@treex_kind", kind.as_str())?;
+        self.tmux.set_pane_option(&id, "@treex_path", &path.to_string_lossy())?;
+        self.tmux.set_pane_option(&id, "@treex_wt", name)?;
+        Ok(id)
+    }
+
+    /// Restart the process of (worktree, kind) from scratch. Keeps the pane (and its
+    /// place: slot or background) when it exists, otherwise starts a new one.
+    pub fn restart(&self, path: &Path, name: &str, kind: Kind) -> Result<String> {
+        match self.find_pane(path, kind)? {
+            Some(p) => {
+                self.tmux.respawn_pane(&p.id, path, self.command_for(kind).as_deref())?;
+                Ok(p.id)
+            }
+            None => self.ensure_pane(path, name, kind),
+        }
+    }
+
+    /// Put the (worktree, kind) pane in the slot.
+    pub fn show(&self, path: &Path, name: &str, kind: Kind) -> Result<()> {
+        let id = self.ensure_pane(path, name, kind)?;
+        match self.slot()? {
+            Some(s) if s.id == id => {}
+            Some(s) => self.tmux.swap_panes(&id, &s.id)?,
+            None => self.tmux.join_right(&id, &self.tui_pane)?,
+        }
+        let _ = self.tmux.resize_width(&self.tui_pane, self.sidebar_width);
+        let _ = self
+            .tmux
+            .set_session_option(&self.session, "@treex_current", &format!("{name} · {}", kind.as_str()));
+        Ok(())
+    }
+
+    pub fn focus_slot(&self) -> Result<()> {
+        if let Some(s) = self.slot()? {
+            self.tmux.select_pane(&s.id)?;
+        }
+        Ok(())
+    }
+
+    /// Swap the slot between claude and shell of the worktree it shows.
+    pub fn toggle_shell(&self) -> Result<()> {
+        let Some(slot) = self.slot()? else { return Ok(()) };
+        let (Some(kind), Some(path)) = (slot.kind, slot.wt_path.clone()) else { return Ok(()) };
+        self.show(&path, &slot.wt_name, kind.other())?;
+        self.focus_slot()
+    }
+
+    /// Kill every pane belonging to a worktree.
+    pub fn kill_worktree(&self, path: &Path) -> Result<()> {
+        for p in self.panes()? {
+            if p.wt_path.as_deref() == Some(path) {
+                let _ = self.tmux.kill_pane(&p.id);
+            }
+        }
+        Ok(())
+    }
+}

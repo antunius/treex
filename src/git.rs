@@ -1,0 +1,271 @@
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub head: String,
+    /// Short branch name (`feat-x`), None when detached.
+    pub branch: Option<String>,
+    pub is_main: bool,
+    pub prunable: bool,
+}
+
+impl Worktree {
+    /// Display name: branch, or the directory name when detached.
+    pub fn name(&self) -> String {
+        match &self.branch {
+            Some(b) => b.clone(),
+            None => self
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "?".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Status {
+    pub changed: usize,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        // Never hang waiting for credentials (pull/fetch run without a terminal).
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .context("falha ao executar git")?;
+    if !out.status.success() {
+        // Only git's own message (without the long paths of the command line).
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = stderr
+            .lines()
+            .map(|l| l.trim().trim_start_matches("fatal: ").trim_start_matches("error: "))
+            .filter(|l| !l.is_empty() && !l.starts_with("hint:"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        bail!("git {}: {}", args.iter().take(2).copied().collect::<Vec<_>>().join(" "), msg);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Parse `git worktree list --porcelain`.
+pub fn parse_worktree_list(text: &str) -> Vec<Worktree> {
+    let mut out = Vec::new();
+    for block in text.split("\n\n") {
+        let mut path = None;
+        let mut head = String::new();
+        let mut branch = None;
+        let mut prunable = false;
+        let mut bare = false;
+        for line in block.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(p));
+            } else if let Some(h) = line.strip_prefix("HEAD ") {
+                head = h.to_string();
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+            } else if line.starts_with("prunable") {
+                prunable = true;
+            } else if line == "bare" {
+                bare = true;
+            }
+        }
+        if let (Some(path), false) = (path, bare) {
+            let is_main = out.is_empty();
+            out.push(Worktree { path, head, branch, is_main, prunable });
+        }
+    }
+    out
+}
+
+/// Parse `git status --porcelain=2 --branch`.
+pub fn parse_status(text: &str) -> Status {
+    let mut s = Status::default();
+    for line in text.lines() {
+        if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            for part in ab.split_whitespace() {
+                if let Some(n) = part.strip_prefix('+') {
+                    s.ahead = n.parse().unwrap_or(0);
+                } else if let Some(n) = part.strip_prefix('-') {
+                    s.behind = n.parse().unwrap_or(0);
+                }
+            }
+        } else if !line.starts_with('#') && !line.is_empty() {
+            s.changed += 1;
+        }
+    }
+    s
+}
+
+/// Main worktree root for any path inside a repo (or inside one of its worktrees).
+pub fn repo_root(path: &Path) -> Result<PathBuf> {
+    git(path, &["rev-parse", "--git-dir"])
+        .with_context(|| format!("{} não é um repositório git", path.display()))?;
+    let list = list_worktrees(path)?;
+    list.into_iter()
+        .next()
+        .map(|w| w.path)
+        .context("nenhuma worktree encontrada")
+}
+
+pub fn list_worktrees(root: &Path) -> Result<Vec<Worktree>> {
+    Ok(parse_worktree_list(&git(root, &["worktree", "list", "--porcelain"])?))
+}
+
+pub fn status(path: &Path) -> Result<Status> {
+    Ok(parse_status(&git(path, &["status", "--porcelain=2", "--branch"])?))
+}
+
+pub fn current_branch(root: &Path) -> Result<String> {
+    Ok(git(root, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_string())
+}
+
+/// Default base for new worktrees: `main`, else `master`, else origin's HEAD branch,
+/// else the current branch.
+pub fn default_branch(root: &Path) -> String {
+    for b in ["main", "master"] {
+        if branch_exists(root, b) {
+            return b.to_string();
+        }
+    }
+    if let Ok(r) = git(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        let r = r.trim();
+        if !r.is_empty() {
+            return r.to_string();
+        }
+    }
+    current_branch(root).unwrap_or_else(|_| "HEAD".into())
+}
+
+pub fn has_upstream(path: &Path) -> bool {
+    git(path, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok()
+}
+
+/// Last non-empty line of a git command's output, as a one-line summary.
+fn summary(out: &str) -> String {
+    out.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("ok").to_string()
+}
+
+/// Fast-forward pull. Uses the upstream if set, otherwise `origin <branch>`.
+pub fn pull(path: &Path, branch: Option<&str>) -> Result<String> {
+    let out = if has_upstream(path) {
+        git(path, &["pull", "--ff-only"])?
+    } else {
+        let Some(b) = branch else { bail!("worktree em detached HEAD: sem branch para dar pull") };
+        git(path, &["pull", "--ff-only", "origin", b])?
+    };
+    Ok(summary(&out))
+}
+
+pub fn fetch(path: &Path) -> Result<String> {
+    git(path, &["fetch", "origin"])?;
+    Ok("fetch ok".into())
+}
+
+/// False for a freshly `git init`-ed repo (unborn HEAD): worktrees need a commit.
+pub fn has_commits(root: &Path) -> bool {
+    git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
+}
+
+pub fn branch_exists(root: &Path, branch: &str) -> bool {
+    git(root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok()
+}
+
+pub fn valid_branch_name(root: &Path, branch: &str) -> bool {
+    !branch.trim().is_empty() && git(root, &["check-ref-format", "--branch", branch]).is_ok()
+}
+
+/// Create a worktree at `dir`. Checks out `branch` if it exists, otherwise creates it from `base`.
+pub fn add_worktree(root: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let dir_s = dir.to_string_lossy();
+    if branch_exists(root, branch) {
+        git(root, &["worktree", "add", &dir_s, branch])?;
+    } else {
+        git(root, &["worktree", "add", "-b", branch, &dir_s, base])?;
+    }
+    Ok(())
+}
+
+pub fn remove_worktree(root: &Path, dir: &Path, force: bool) -> Result<()> {
+    let dir_s = dir.to_string_lossy();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&dir_s);
+    git(root, &args)?;
+    Ok(())
+}
+
+pub fn delete_branch(root: &Path, branch: &str, force: bool) -> Result<()> {
+    git(root, &["branch", if force { "-D" } else { "-d" }, branch])?;
+    Ok(())
+}
+
+/// Copy files listed in config from the main repo into a new worktree (skips missing ones).
+pub fn copy_files(root: &Path, dest: &Path, files: &[String]) -> Result<Vec<String>> {
+    let mut copied = Vec::new();
+    for f in files {
+        let src = root.join(f);
+        let dst = dest.join(f);
+        if src.is_file() && !dst.exists() {
+            if let Some(p) = dst.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::copy(&src, &dst)?;
+            copied.push(f.clone());
+        }
+    }
+    Ok(copied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIST: &str = "worktree /r/main\nHEAD aaa\nbranch refs/heads/main\n\n\
+worktree /r-wt/feat\nHEAD bbb\nbranch refs/heads/feat/x\n\n\
+worktree /r-wt/det\nHEAD ccc\ndetached\n\n\
+worktree /gone\nHEAD ddd\nbranch refs/heads/old\nprunable gitdir file points to non-existent location\n";
+
+    #[test]
+    fn parses_worktree_list() {
+        let w = parse_worktree_list(LIST);
+        assert_eq!(w.len(), 4);
+        assert!(w[0].is_main);
+        assert_eq!(w[0].branch.as_deref(), Some("main"));
+        assert_eq!(w[1].name(), "feat/x");
+        assert!(!w[1].is_main);
+        assert_eq!(w[2].branch, None);
+        assert_eq!(w[2].name(), "det");
+        assert!(w[3].prunable);
+    }
+
+    #[test]
+    fn skips_bare_main() {
+        let w = parse_worktree_list("worktree /r.git\nbare\n\nworktree /r/a\nHEAD a\nbranch refs/heads/a\n");
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].name(), "a");
+    }
+
+    #[test]
+    fn parses_status() {
+        let s = parse_status(
+            "# branch.oid abc\n# branch.head feat\n# branch.upstream origin/feat\n# branch.ab +2 -1\n\
+1 .M N... 100644 100644 100644 a b src/x.rs\n? new.txt\n",
+        );
+        assert_eq!(s, Status { changed: 2, ahead: 2, behind: 1 });
+        assert_eq!(parse_status("# branch.head main\n"), Status::default());
+    }
+}
