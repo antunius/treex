@@ -75,15 +75,48 @@ macro_rules! tr {
 }
 
 pub const PT_BR: &[(&str, &str)] = &[
-    // list + help
+    // list + footer
     ("+ new worktree", "+ nova worktree"),
     ("menu", "menu"),
-    ("focus", "entra"),
     ("new", "nova"),
     ("shell", "shell"),
-    ("delete", "deleta"),
+    ("filter", "filtra"),
+    ("help", "ajuda"),
     ("detach", "sai"),
     ("quit all", "encerra tudo"),
+    ("no worktree matches", "nenhuma worktree encontrada com esse filtro"),
+    // agent states and row tags
+    ("working", "trabalhando"),
+    ("your turn", "sua vez"),
+    ("needs permission", "pede permissão"),
+    ("asks you", "faz uma pergunta"),
+    ("hit an error", "deu erro"),
+    ("finished", "terminou"),
+    ("open", "aberto"),
+    ("exited", "encerrado"),
+    ("exited · R restarts", "encerrado · R reinicia"),
+    ("enter starts claude", "enter inicia o claude"),
+    ("folder missing", "pasta sumiu"),
+    ("no branch", "sem branch"),
+    ("primary", "principal"),
+    // help screen
+    ("states", "estados"),
+    ("claude not started", "claude não iniciado"),
+    ("on the right", "no painel direito"),
+    ("changed files", "arquivos alterados"),
+    ("ahead / behind", "à frente / atrás"),
+    ("shell open", "shell aberto"),
+    ("keys", "teclas"),
+    ("enter claude", "entra no claude"),
+    ("last used pane", "último painel usado"),
+    ("actions menu", "menu de ações"),
+    ("claude / shell", "claude / shell"),
+    ("next waiting", "próximo que espera"),
+    ("same, anywhere", "idem, de qualquer lugar"),
+    ("filter list", "filtra a lista"),
+    ("refresh", "atualiza"),
+    ("detach, keep running", "sai, tudo continua"),
+    ("any key closes", "qualquer tecla fecha"),
     // menu
     ("Enter claude", "Entrar no claude"),
     ("Open shell", "Abrir shell"),
@@ -96,16 +129,22 @@ pub const PT_BR: &[(&str, &str)] = &[
     ("Delete worktree", "Deletar worktree"),
     // prompts
     ("new worktree: branch", "nova worktree: branch"),
-    ("enter ok · esc cancels", "enter ok · esc cancela"),
-    ("{} from", "{} a partir de"),
+    ("enter next · esc cancels", "enter avança · esc cancela"),
+    ("base branch", "branch de origem"),
     ("enter creates · esc cancels", "enter cria · esc cancela"),
+    ("enter keeps · esc clears", "enter mantém · esc limpa"),
     ("delete {}?", "deletar {}?"),
-    ("y yes · any other key no", "y sim · qualquer tecla não"),
-    ("{} has uncommitted changes!", "{} tem mudanças não commitadas!"),
-    ("D forces · any other key cancels", "D força · qualquer tecla cancela"),
+    ("claude is working and will be stopped", "o claude está trabalhando e será interrompido"),
+    ("its claude session will be closed", "a sessão do claude será fechada"),
+    ("uncommitted files lost: {}", "arquivos não commitados perdidos: {}"),
+    ("commits on no branch, lost: {}", "commits sem branch, perdidos: {}"),
+    ("y deletes · esc cancels", "y deleta · esc cancela"),
+    ("D deletes anyway · esc cancels", "D deleta mesmo assim · esc cancela"),
     ("delete branch {} too?", "apagar branch {} também?"),
-    ("y yes · D forces · other no", "y sim · D força · outra não"),
-    ("quit ALL sessions (claudes)?", "encerrar TODAS as sessões (claudes)?"),
+    ("y deletes · D forces · esc keeps", "y apaga · D força · esc mantém"),
+    ("quit everything?", "encerrar tudo?"),
+    ("claudes that will be closed: {}", "claudes que serão fechados: {}"),
+    ("y quits · esc cancels", "y encerra · esc cancela"),
     // messages
     (
         "prunable worktree: the folder no longer exists (d to remove)",
@@ -122,7 +161,9 @@ pub const PT_BR: &[(&str, &str)] = &[
     ("invalid branch name: '{}'", "nome de branch inválido: '{}'"),
     ("branch {} deleted", "branch {} apagada"),
     ("{} is not merged. D forces", "{} não está mergeada. D força"),
+    ("{} is locked. Run `git worktree unlock` first", "{} está travada. Rode `git worktree unlock` antes"),
     ("refreshed", "atualizado"),
+    ("no other claude is waiting", "nenhum outro claude esperando"),
     ("already exists: {}", "já existe: {}"),
     ("created {}{}", "criada {}{}"),
     ("{} removed", "{} removida"),
@@ -132,6 +173,20 @@ pub const PT_BR: &[(&str, &str)] = &[
     ("{} is not a git repository", "{} não é um repositório git"),
     ("no worktree found", "nenhuma worktree encontrada"),
     ("detached HEAD worktree: no branch to pull", "worktree em detached HEAD: sem branch para dar pull"),
+    ("this repository has no 'origin' remote", "este repositório não tem o remote 'origin'"),
+    ("branch not on origin yet: push it first", "a branch ainda não está no origin: faça push antes"),
+    (
+        "diverged from the remote: merge or rebase in the shell (s)",
+        "divergiu do remoto: faça merge ou rebase no shell (s)",
+    ),
+    (
+        "local changes would be overwritten: commit them first",
+        "mudanças locais seriam sobrescritas: faça commit antes",
+    ),
+    (
+        "couldn't reach origin: check your network and credentials",
+        "não consegui acessar o origin: confira a rede e as credenciais",
+    ),
     ("pane not found", "pane não encontrado"),
     ("list (tui) pane not found in the session", "pane da lista (tui) não encontrado na sessão"),
     ("couldn't open the IDE ({})", "não consegui abrir a IDE ({})"),
@@ -144,7 +199,9 @@ pub const PT_BR: &[(&str, &str)] = &[
     ("failed to start tmux", "falha ao iniciar o tmux"),
     ("--inner must run inside tmux; just run `treex`", "--inner precisa rodar dentro do tmux; rode só `treex`"),
     // tmux status bar
-    ("Tab focus · C-q list · C-t claude⇄shell", "Tab entra · C-q lista · C-t claude⇄shell"),
+    ("{} goes", "{} vai"),
+    ("C-q list", "C-q lista"),
+    ("C-q list · C-t claude⇄shell", "C-q lista · C-t claude⇄shell"),
 ];
 
 #[cfg(test)]
@@ -186,6 +243,7 @@ mod tests {
     #[test]
     fn every_tr_literal_is_translated() {
         let sources = [
+            include_str!("agent.rs"),
             include_str!("app.rs"),
             include_str!("ui.rs"),
             include_str!("main.rs"),

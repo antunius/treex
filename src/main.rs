@@ -9,7 +9,7 @@ use treex::config::{Config, config_path};
 use treex::tmux::{self, Kind, Tmux};
 use treex::util::shell_quote;
 use treex::workspace::Workspace;
-use treex::{git, i18n, tr, ui};
+use treex::{agent, git, i18n, tr, ui};
 
 const BANNER: &str = r#"
                __
@@ -33,6 +33,12 @@ struct Cli {
     /// (internal) toggle claude/shell in the slot, used by the C-t binding
     #[arg(long, hide = true)]
     toggle_shell: bool,
+    /// (internal) go to the claude waiting the longest, used by the jump key
+    #[arg(long, hide = true)]
+    next: bool,
+    /// (internal) record claude's state from a hook event on stdin
+    #[arg(long, hide = true)]
+    hook: bool,
     #[arg(long, hide = true)]
     pane: Option<String>,
 }
@@ -46,6 +52,10 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    if cli.hook {
+        agent::run_hook(&std::io::read_to_string(std::io::stdin()).unwrap_or_default());
+        return Ok(());
+    }
     // Pick the language before surfacing config errors, so those are translated too.
     let cfg = Config::load();
     i18n::set(i18n::resolve(cfg.as_ref().map(|c| c.lang.as_str()).unwrap_or("")));
@@ -54,13 +64,19 @@ fn run() -> Result<()> {
         bail!("{}", tr!("treex needs tmux. Install it with: brew install tmux"));
     }
 
-    if cli.toggle_shell {
+    if cli.toggle_shell || cli.next {
         let pane = cli
             .pane
             .or_else(|| std::env::var("TMUX_PANE").ok())
             .with_context(|| tr!("missing --pane"))?;
         let ws = Workspace::from_pane(Tmux::default(), &pane, cfg.sidebar_width, cfg.claude_cmd.clone())?;
-        return ws.toggle_shell();
+        if cli.toggle_shell {
+            return ws.toggle_shell();
+        }
+        if !ws.jump_next()? {
+            let _ = ws.tmux.run(&["display-message", "-d", "1500", "-t", &pane, &format!(" {}", tr!("no other claude is waiting"))]);
+        }
+        return Ok(());
     }
 
     let start = match cli.repo {
@@ -72,26 +88,28 @@ fn run() -> Result<()> {
     if cli.inner {
         run_tui(cfg, root)
     } else {
-        bootstrap(&root)
+        bootstrap(&cfg, &root)
     }
 }
 
 /// Write the tmux config with the absolute path of this binary baked in.
-fn write_tmux_conf(exe: &Path) -> Result<PathBuf> {
+fn write_tmux_conf(cfg: &Config, exe: &Path) -> Result<PathBuf> {
     let dir = config_path().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("tmux.conf");
     let text = tmux::TMUX_CONF_TEMPLATE
         .replace("{TREEX}", &shell_quote(&exe.to_string_lossy()))
-        .replace("{HINTS}", &tr!("Tab focus · C-q list · C-t claude⇄shell"));
+        .replace("{JUMP_KEY}", cfg.jump_key())
+        .replace("{HINT_LIST}", &tr!("C-q list"))
+        .replace("{HINTS}", &tr!("C-q list · C-t claude⇄shell"));
     std::fs::write(&path, text)?;
     Ok(path)
 }
 
 /// Create (or reattach to) the repo's tmux session and attach the terminal to it.
-fn bootstrap(root: &Path) -> Result<()> {
+fn bootstrap(cfg: &Config, root: &Path) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let conf = write_tmux_conf(&exe)?;
+    let conf = write_tmux_conf(cfg, &exe)?;
     let t = Tmux::default();
     let session = tmux::session_name(root);
     let inner_cmd = format!(
@@ -155,10 +173,16 @@ fn run_tui(cfg: Config, root: PathBuf) -> Result<()> {
                 match event::read()? {
                     Event::Key(k) if k.kind == KeyEventKind::Press => app.on_key(k),
                     Event::Mouse(m) => app.on_mouse(m),
+                    Event::Resize(..) => app.on_resize(),
                     _ => {}
                 }
             }
             app.tick();
+            if std::mem::take(&mut app.ring) && app.cfg.bell {
+                use std::io::Write;
+                let mut out = std::io::stdout();
+                let _ = out.write_all(b"\x07").and_then(|_| out.flush());
+            }
         }
         Ok(())
     })();

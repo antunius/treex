@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use crate::agent::Agent;
 use crate::tr;
 
 pub const SOCKET: &str = "treex";
@@ -37,6 +38,8 @@ impl Kind {
     }
 }
 
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ksh", "nu", "tcsh"];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pane {
     pub id: String,
@@ -44,9 +47,31 @@ pub struct Pane {
     pub kind: Option<Kind>,
     pub wt_path: Option<PathBuf>,
     pub wt_name: String,
+    pub state: String,
+    /// Foreground process of the pane.
+    pub command: String,
+    /// When the state began (unix seconds) and what claude said or asked.
+    pub since: u64,
+    pub note: String,
+    /// Focused pane of its window.
+    pub active: bool,
 }
 
-const PANE_FMT: &str = "#{pane_id}\t#{window_id}\t#{@treex_kind}\t#{@treex_path}\t#{@treex_wt}";
+impl Pane {
+    pub fn agent(&self) -> Agent {
+        match Agent::parse(&self.state) {
+            // The user may have started claude again by hand in the leftover shell.
+            Agent::Exited if !SHELLS.contains(&self.command.trim_start_matches('-')) => Agent::Open,
+            a => a,
+        }
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.kind == Some(Kind::Claude) && self.agent().is_waiting()
+    }
+}
+
+const PANE_FMT: &str = "#{pane_id}\t#{window_id}\t#{@treex_kind}\t#{@treex_path}\t#{@treex_wt}\t#{@treex_state}\t#{pane_current_command}\t#{@treex_since}\t#{pane_active}\t#{@treex_note}";
 
 pub fn parse_panes(text: &str) -> Vec<Pane> {
     text.lines()
@@ -58,7 +83,12 @@ pub fn parse_panes(text: &str) -> Vec<Pane> {
             let kind = it.next().and_then(Kind::parse);
             let wt_path = it.next().filter(|s| !s.is_empty()).map(PathBuf::from);
             let wt_name = it.next().unwrap_or("").to_string();
-            Pane { id, window, kind, wt_path, wt_name }
+            let state = it.next().unwrap_or("").to_string();
+            let command = it.next().unwrap_or("").to_string();
+            let since = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let active = it.next() == Some("1");
+            let note = it.next().unwrap_or("").to_string();
+            Pane { id, window, kind, wt_path, wt_name, state, command, since, active, note }
         })
         .collect()
 }
@@ -184,6 +214,11 @@ impl Tmux {
         self.run(&["resize-pane", "-t", pane, "-x", &width.to_string()]).map(|_| ())
     }
 
+    /// Width of the window that contains `pane`.
+    pub fn window_width(&self, pane: &str) -> Result<u16> {
+        Ok(self.run(&["display-message", "-p", "-t", pane, "#{window_width}"])?.parse()?)
+    }
+
     pub fn select_pane(&self, pane: &str) -> Result<()> {
         self.run(&["select-pane", "-t", pane]).map(|_| ())
     }
@@ -219,6 +254,18 @@ mod tests {
         assert_eq!(p[1].wt_path.as_deref(), Some(Path::new("/r-wt/a")));
         assert_eq!(p[1].wt_name, "feat-a");
         assert_eq!(p[2].kind, None);
+    }
+
+    #[test]
+    fn agent_state_from_pane() {
+        let agent = |state: &str, cmd: &str| {
+            parse_panes(&format!("%1\t@1\tclaude\t/a\ta\t{state}\t{cmd}"))[0].agent()
+        };
+        assert_eq!(agent("", "claude"), Agent::Open);
+        assert_eq!(agent("working", "claude"), Agent::Working);
+        assert_eq!(agent("done", "claude"), Agent::Waiting(crate::agent::Reason::Done));
+        assert_eq!(agent("exited", "zsh"), Agent::Exited);
+        assert_eq!(agent("exited", "claude"), Agent::Open);
     }
 
     #[test]

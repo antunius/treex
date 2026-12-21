@@ -22,6 +22,15 @@ copy_files = [".env"]
 
 # Width (columns) of the worktree list on the left
 sidebar_width = 30
+
+# Show a line of what claude said or asked under each worktree that waits for you
+show_last_text = true
+
+# Ring the terminal bell when a claude starts waiting for you
+bell = true
+
+# Global key that jumps to the claude waiting the longest (tmux key name)
+jump_key = "C-]"
 "#;
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -33,6 +42,9 @@ pub struct Config {
     pub worktrees_dir: String,
     pub copy_files: Vec<String>,
     pub sidebar_width: u16,
+    pub show_last_text: bool,
+    pub bell: bool,
+    pub jump_key: String,
 }
 
 impl Default for Config {
@@ -44,6 +56,9 @@ impl Default for Config {
             worktrees_dir: String::new(),
             copy_files: vec![".env".into()],
             sidebar_width: 30,
+            show_last_text: true,
+            bell: true,
+            jump_key: "C-]".into(),
         }
     }
 }
@@ -65,6 +80,13 @@ pub fn config_path() -> PathBuf {
 }
 
 impl Config {
+    /// `jump_key` if it is safe to write in tmux.conf, else the default.
+    pub fn jump_key(&self) -> &str {
+        let key = self.jump_key.trim();
+        let ok = !key.is_empty() && key.chars().all(|c| c.is_ascii_graphic() && !"'\"#{};".contains(c));
+        if ok { key } else { "C-]" }
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         toml::from_str(text).with_context(|| tr!("invalid config.toml"))
     }
@@ -114,6 +136,14 @@ mod tests {
     #[test]
     fn default_file_matches_default_struct() {
         assert_eq!(Config::parse(DEFAULT_CONFIG).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn jump_key_cannot_break_the_tmux_conf() {
+        let key = |k: &str| Config { jump_key: k.into(), ..Config::default() }.jump_key().to_string();
+        assert_eq!(key("M-n"), "M-n");
+        assert_eq!(key("a' ; kill-server"), "C-]");
+        assert_eq!(key(""), "C-]");
     }
 
     #[test]

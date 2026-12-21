@@ -34,6 +34,62 @@ pub fn truncate(s: &str, max: usize) -> String {
     out
 }
 
+/// Truncate to `max` chars cutting the middle, so names that share a long prefix stay
+/// distinguishable: `feat/checkout-retry-jitter` -> `feat/check…ry-jitter`.
+pub fn truncate_middle(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    if max < 3 {
+        return truncate(s, max);
+    }
+    let tail = max / 2;
+    let head = max - 1 - tail;
+    let mut out: String = s.chars().take(head).collect();
+    out.push('…');
+    out.extend(s.chars().skip(n - tail));
+    out
+}
+
+/// Coarse elapsed time: `40s`, `4min`, `2h`, `1d`.
+pub fn elapsed(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}min", secs / 60),
+        3600..86400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
+}
+
+/// Word-wrap to `width` chars; words longer than a line are split.
+pub fn wrap(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        let cur_len = cur.chars().count();
+        if cur_len > 0 && cur_len + 1 + word.len() > width {
+            lines.push(std::mem::take(&mut cur));
+        }
+        while word.len() > width {
+            lines.push(word.drain(..width).collect());
+        }
+        if word.is_empty() {
+            continue;
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.extend(word);
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,5 +113,28 @@ mod tests {
     fn truncates() {
         assert_eq!(truncate("abc", 5), "abc");
         assert_eq!(truncate("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn middle_truncation_keeps_siblings_distinct() {
+        let a = truncate_middle("feat/checkout-payment-retry-backoff", 24);
+        let b = truncate_middle("feat/checkout-payment-retry-jitter", 24);
+        assert_ne!(a, b);
+        assert_eq!(a.chars().count(), 24);
+        assert!(a.starts_with("feat/") && a.ends_with("backoff"));
+        assert_eq!(truncate_middle("abc", 3), "abc");
+        assert_eq!(truncate_middle("abcdef", 0), "");
+    }
+
+    #[test]
+    fn elapsed_uses_the_largest_unit() {
+        assert_eq!([40, 240, 7300, 90000].map(elapsed), ["40s", "4min", "2h", "1d"]);
+    }
+
+    #[test]
+    fn wraps_words_and_splits_long_ones() {
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap("a abcdefgh", 4), ["a", "abcd", "efgh"]);
+        assert!(wrap("", 5).is_empty());
     }
 }
