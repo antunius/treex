@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::tr;
 use crate::git::{self, Status, Worktree};
+use crate::hooks::{ClaudeState, now_secs};
 use crate::launch;
 use crate::tmux::{Kind, MAIN_AGENT};
 use crate::workspace::Workspace;
@@ -13,7 +14,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 const SHOW_DEBOUNCE: Duration = Duration::from_millis(150);
-const REFRESH_EVERY: Duration = Duration::from_secs(3);
+/// Worktree list + panes, agent states included (cheap: two commands).
+const REFRESH_EVERY: Duration = Duration::from_secs(1);
+/// git status of every worktree, in a background thread.
+const STATUS_EVERY: Duration = Duration::from_secs(3);
 
 /// One claude agent of a worktree.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +26,27 @@ pub struct Agent {
     pub running: bool,
     /// Terminal title claude set (its current task), may be empty.
     pub title: String,
+    /// State reported by the claude hooks, and when it changed (unix secs).
+    pub state: Option<ClaudeState>,
+    pub state_at: Option<u64>,
+}
+
+impl Agent {
+    /// The hook state, unless claude is no longer running.
+    pub fn live_state(&self) -> Option<ClaudeState> {
+        if self.running { self.state } else { None }
+    }
+}
+
+/// How much an agent's state needs the user: higher first.
+fn urgency(s: Option<ClaudeState>) -> u8 {
+    match s {
+        Some(ClaudeState::Waiting) => 4,
+        Some(ClaudeState::Working) => 3,
+        Some(ClaudeState::Done) => 2,
+        Some(ClaudeState::Idle) => 1,
+        _ => 0,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +61,11 @@ pub struct Row {
 impl Row {
     pub fn claude_running(&self) -> bool {
         self.agents.iter().any(|a| a.running)
+    }
+
+    /// The agent whose state the worktree row shows: the one that most needs the user.
+    pub fn lead_agent(&self) -> Option<&Agent> {
+        self.agents.iter().filter(|a| a.running).max_by_key(|a| urgency(a.live_state()))
     }
 }
 
@@ -170,6 +200,7 @@ pub enum Mode {
 
 /// (label for the message, result) of a background git job.
 type JobResult = (String, Result<String, String>);
+type StatusResult = Vec<(PathBuf, Option<Status>)>;
 
 pub struct App {
     pub cfg: Config,
@@ -192,6 +223,12 @@ pub struct App {
     last_refresh: Instant,
     jobs_tx: Sender<JobResult>,
     jobs_rx: Receiver<JobResult>,
+    status_tx: Sender<StatusResult>,
+    status_rx: Receiver<StatusResult>,
+    status_busy: bool,
+    last_status: Instant,
+    /// When each agent was last in the slot (unix secs): a `Done` after that is unseen.
+    last_seen: HashMap<(PathBuf, Kind), u64>,
     pub quit: bool,
 }
 
@@ -202,6 +239,7 @@ impl App {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         let (jobs_tx, jobs_rx) = channel();
+        let (status_tx, status_rx) = channel();
         let mut app = Self {
             cfg,
             root,
@@ -220,9 +258,15 @@ impl App {
             last_refresh: Instant::now(),
             jobs_tx,
             jobs_rx,
+            status_tx,
+            status_rx,
+            status_busy: false,
+            last_status: Instant::now(),
+            last_seen: HashMap::new(),
             quit: false,
         };
         app.refresh();
+        app.refresh_status();
         // Reattaching: select whatever is already in the slot. Fresh start: show main.
         app.list.select(Some(if app.rows.is_empty() { 0 } else { 1 }));
         if let Some((p, k)) = app.shown.clone() {
@@ -307,6 +351,8 @@ impl App {
         self.message = Some((msg.to_string(), true));
     }
 
+    /// Reload the worktree list and the panes (agents, their hook states, shells). Git
+    /// status is kept from the last background run; see `refresh_status`.
     pub fn refresh(&mut self) {
         self.last_refresh = Instant::now();
         let wts = match git::list_worktrees(&self.root) {
@@ -314,6 +360,8 @@ impl App {
             Err(e) => return self.error(e),
         };
         let panes = self.ws.panes().unwrap_or_default();
+        let mut old: HashMap<PathBuf, Option<Status>> =
+            self.rows.drain(..).map(|r| (r.wt.path, r.status)).collect();
         fn mine<'a>(panes: &'a [crate::tmux::Pane], p: &'a PathBuf) -> impl Iterator<Item = &'a crate::tmux::Pane> {
             panes.iter().filter(move |x| x.wt_path.as_ref() == Some(p))
         }
@@ -322,12 +370,18 @@ impl App {
             .map(|wt| {
                 let mut agents: Vec<Agent> = mine(&panes, &wt.path)
                     .filter(|x| matches!(x.kind, Some(Kind::Claude(_))))
-                    .map(|x| Agent { kind: x.kind.unwrap_or(MAIN_AGENT), running: x.running(), title: x.title.clone() })
+                    .map(|x| Agent {
+                        kind: x.kind.unwrap_or(MAIN_AGENT),
+                        running: x.running(),
+                        title: x.title.clone(),
+                        state: x.state,
+                        state_at: x.state_at,
+                    })
                     .collect();
                 agents.sort_by_key(|a| a.kind.agent());
                 let shell = mine(&panes, &wt.path).any(|x| x.kind == Some(Kind::Shell));
                 Row {
-                    status: if wt.prunable { None } else { git::status(&wt.path).ok() },
+                    status: old.remove(&wt.path).flatten(),
                     shell,
                     agents,
                     wt,
@@ -342,8 +396,78 @@ impl App {
             .and_then(|s| Some((s.wt_path?, s.kind?)));
         if let Some((p, k)) = &self.shown {
             self.last_kind.insert(p.clone(), *k);
+            // what is in the slot counts as seen
+            self.last_seen.insert((p.clone(), *k), now_secs());
         }
         self.rebuild_entries();
+    }
+
+    /// Recompute git status of every worktree in a background thread (one run at a time).
+    pub fn refresh_status(&mut self) {
+        self.last_status = Instant::now();
+        if self.status_busy {
+            return;
+        }
+        self.status_busy = true;
+        let root = self.root.clone();
+        let wts: Vec<Worktree> = self.rows.iter().map(|r| r.wt.clone()).collect();
+        let tx = self.status_tx.clone();
+        std::thread::spawn(move || {
+            let res = wts
+                .into_iter()
+                .map(|wt| {
+                    let s = if wt.prunable { None } else { git::full_status(&root, &wt).ok() };
+                    (wt.path, s)
+                })
+                .collect();
+            let _ = tx.send(res);
+        });
+    }
+
+    /// Agent `a` of worktree `path` finished and wasn't looked at since (nor is on screen).
+    pub fn unseen(&self, path: &Path, a: &Agent) -> bool {
+        let key = (path.to_path_buf(), a.kind);
+        let shown = self.shown.as_ref().is_some_and(|(p, k)| p == path && *k == a.kind);
+        a.live_state() == Some(ClaudeState::Done)
+            && !shown
+            && a.state_at.unwrap_or(0) > self.last_seen.get(&key).copied().unwrap_or(0)
+    }
+
+    pub fn row_unseen(&self, row: &Row) -> bool {
+        row.agents.iter().any(|a| self.unseen(&row.wt.path, a))
+    }
+
+    /// Select the next agent that needs the user (waiting first, then done and unseen),
+    /// after the selected item, and show it.
+    fn next_attention(&mut self) {
+        let cur = self.sel_index();
+        let n = self.entries.len();
+        // (entry index, row, agent) of every agent, in list order starting after `cur`
+        let mut cands: Vec<(usize, usize, Kind)> = Vec::new();
+        for d in 1..n {
+            let e = (cur + d) % n;
+            match self.entries[e] {
+                Entry::Wt(i) if self.rows[i].agents.len() <= 1 => {
+                    cands.extend(self.rows[i].agents.first().map(|a| (e, i, a.kind)));
+                }
+                Entry::Agent(i, k) => cands.push((e, i, k)),
+                _ => {}
+            }
+        }
+        let agent = |&(_, i, k): &(usize, usize, Kind)| self.rows[i].agents.iter().find(|a| a.kind == k);
+        let pick = cands
+            .iter()
+            .find(|c| agent(c).is_some_and(|a| a.live_state() == Some(ClaudeState::Waiting)))
+            .or_else(|| cands.iter().find(|c| agent(c).is_some_and(|a| self.unseen(&self.rows[c.1].wt.path, a))))
+            .copied();
+        match pick {
+            Some((e, _, k)) => {
+                self.list.select(Some(e));
+                self.pending_show = None;
+                self.show_selected(Some(k));
+            }
+            None => self.info(tr!("no agent is waiting for you")),
+        }
     }
 
     /// Called every loop iteration.
@@ -354,6 +478,15 @@ impl App {
                 Err(e) => self.error(format!("{label}: {e}")),
             }
             self.refresh();
+            self.refresh_status();
+        }
+        while let Ok(res) = self.status_rx.try_recv() {
+            self.status_busy = false;
+            for (path, s) in res {
+                if let Some(r) = self.rows.iter_mut().find(|r| r.wt.path == path) {
+                    r.status = s;
+                }
+            }
         }
         if let Some(t) = self.pending_show {
             if t.elapsed() >= SHOW_DEBOUNCE {
@@ -364,6 +497,9 @@ impl App {
         if self.last_refresh.elapsed() >= REFRESH_EVERY {
             self.refresh();
         }
+        if self.last_status.elapsed() >= STATUS_EVERY {
+            self.refresh_status();
+        }
     }
 
     /// Put the selected item in the slot (kind None = the selected agent, else the last
@@ -373,6 +509,7 @@ impl App {
         // C-t toggles outside the TUI: remember what the slot shows before swapping it out.
         if let Ok(Some(s)) = self.ws.slot() {
             if let (Some(p), Some(k)) = (s.wt_path, s.kind) {
+                self.last_seen.insert((p.clone(), k), now_secs());
                 self.last_kind.insert(p, k);
             }
         }
@@ -396,7 +533,7 @@ impl App {
                 if let Some(r) = self.selected_mut() {
                     match kind {
                         Kind::Claude(_) if !r.agents.iter().any(|a| a.kind == kind) => {
-                            r.agents.push(Agent { kind, running: true, title: String::new() });
+                            r.agents.push(Agent { kind, running: true, title: String::new(), state: None, state_at: None });
                             r.agents.sort_by_key(|a| a.kind.agent());
                             added = true;
                         }
@@ -754,8 +891,10 @@ impl App {
                 }
             }
             KeyCode::Char('Q') => self.mode = Mode::ConfirmQuitAll,
+            KeyCode::Char('w') => self.next_attention(),
             KeyCode::Char('r') => {
                 self.refresh();
+                self.refresh_status();
                 self.info(tr!("refreshed"));
             }
             // The menu's letter shortcuts also work straight from the list.
@@ -781,6 +920,7 @@ impl App {
         }
         let copied = git::copy_files(&self.root, &dir, &self.cfg.copy_files).unwrap_or_default();
         self.refresh();
+        self.refresh_status();
         // git may report the canonical path; match on that.
         let canon = dir.canonicalize().unwrap_or(dir.clone());
         self.select_path(&canon);
@@ -855,7 +995,7 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), items.len());
         // and none clash with list-only keys
-        for k in ['j', 'k', 'g', 'G', 'l', 't', 'n', 'q', 'Q', 'r', 'h'] {
+        for k in ['j', 'k', 'g', 'G', 'l', 't', 'n', 'q', 'Q', 'r', 'h', 'w'] {
             assert!(!keys.contains(&k), "key {k} clashes");
         }
     }
@@ -864,7 +1004,7 @@ mod tests {
         Row {
             wt: wt(false, false),
             status: None,
-            agents: agents.iter().map(|n| Agent { kind: Kind::Claude(*n), running: true, title: String::new() }).collect(),
+            agents: agents.iter().map(|n| Agent { kind: Kind::Claude(*n), running: true, title: String::new(), state: None, state_at: None }).collect(),
             shell: false,
         }
     }

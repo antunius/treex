@@ -14,6 +14,10 @@ ide = "intellij"
 # Command run in each worktree's "claude" pane
 claude_cmd = "claude"
 
+# Hooks in claude (via --settings) so the list shows whether it is working,
+# waiting for you or done. Your ~/.claude is left untouched.
+claude_hooks = true
+
 # Where new worktrees are created. Empty = <repo-parent>/<repo>-wt/<branch>
 worktrees_dir = ""
 
@@ -30,6 +34,7 @@ pub struct Config {
     pub lang: String,
     pub ide: String,
     pub claude_cmd: String,
+    pub claude_hooks: bool,
     pub worktrees_dir: String,
     pub copy_files: Vec<String>,
     pub sidebar_width: u16,
@@ -41,6 +46,7 @@ impl Default for Config {
             lang: "en".into(),
             ide: "intellij".into(),
             claude_cmd: "claude".into(),
+            claude_hooks: true,
             worktrees_dir: String::new(),
             copy_files: vec![".env".into()],
             sidebar_width: 30,
@@ -84,6 +90,21 @@ impl Config {
         Self::parse(&text)
     }
 
+    /// Store the UI language in config.toml: the default file with that language when
+    /// there is none yet, else only its `lang` line changes.
+    pub fn save_lang(code: &str) -> Result<()> {
+        let path = config_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => with_lang(&t, code),
+            Err(_) => with_lang(DEFAULT_CONFIG, code),
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, text)?;
+        Ok(())
+    }
+
     /// Directory for a new worktree of `branch` in repo `root`.
     pub fn worktree_path(&self, root: &Path, branch: &str) -> PathBuf {
         let name = crate::util::sanitize(branch);
@@ -98,6 +119,33 @@ impl Config {
     }
 }
 
+/// `text` with its `lang = ...` line set to `code` (added at the top if missing).
+pub fn with_lang(text: &str, code: &str) -> String {
+    let line = format!("lang = \"{code}\"");
+    let is_lang = |l: &str| {
+        let l = l.trim_start();
+        l.strip_prefix("lang").is_some_and(|r| r.trim_start().starts_with('='))
+    };
+    let mut found = false;
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            if !found && is_lang(l) {
+                found = true;
+                line.clone()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        out.insert(0, line);
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
 fn expand_tilde(p: &str) -> PathBuf {
     if let Some(rest) = p.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
@@ -110,6 +158,17 @@ fn expand_tilde(p: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrites_lang_line() {
+        let pt = with_lang(DEFAULT_CONFIG, "pt-BR");
+        assert_eq!(Config::parse(&pt).unwrap().lang, "pt-BR");
+        assert_eq!(pt.matches("\nlang =").count(), 1);
+        assert_eq!(Config::parse(&pt).unwrap(), Config { lang: "pt-BR".into(), ..Config::default() });
+        assert_eq!(with_lang("ide = \"vscode\"\n", "en"), "lang = \"en\"\nide = \"vscode\"\n");
+        // `language = ...` is another key, left alone
+        assert_eq!(with_lang("language = 1\n", "en"), "lang = \"en\"\nlanguage = 1\n");
+    }
 
     #[test]
     fn default_file_matches_default_struct() {

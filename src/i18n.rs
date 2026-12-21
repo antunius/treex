@@ -17,6 +17,14 @@ impl Lang {
             _ => None,
         }
     }
+
+    /// The value written to `lang` in config.toml.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::PtBr => "pt-BR",
+        }
+    }
 }
 
 static LANG: OnceLock<Lang> = OnceLock::new();
@@ -75,6 +83,26 @@ macro_rules! tr {
 }
 
 pub const PT_BR: &[(&str, &str)] = &[
+    // claude status (hooks) + details panel
+    ("no agent is waiting for you", "nenhum agente esperando você"),
+    ("folder no longer exists", "a pasta não existe mais"),
+    ("git status…", "status git…"),
+    ("up to date with {}", "em dia com {}"),
+    ("{} ahead of {}", "{} à frente de {}"),
+    ("{} behind {}", "{} atrás de {}"),
+    ("clean", "limpa"),
+    ("{} changed files", "{} arquivos alterados"),
+    ("{}: not started", "{}: não iniciado"),
+    ("{}: exited", "{}: encerrado"),
+    ("{}: no status yet", "{}: sem status ainda"),
+    ("{}: {} for {}", "{}: {} há {}"),
+    ("next", "próxima"),
+    ("saved in {}", "salvo em {}"),
+    ("unexpected rev-list output", "saída inesperada do rev-list"),
+    ("open, no task", "aberto, sem tarefa"),
+    ("working", "trabalhando"),
+    ("waiting for you", "esperando você"),
+    ("done, your turn", "terminou, sua vez"),
     // list + help
     ("+ new worktree", "+ nova worktree"),
     ("menu", "menu"),
@@ -203,6 +231,7 @@ mod tests {
             include_str!("launch.rs"),
             include_str!("config.rs"),
             include_str!("workspace.rs"),
+            include_str!("hooks.rs"),
         ];
         let mut missing = Vec::new();
         let mut found = 0;

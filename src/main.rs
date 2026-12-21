@@ -9,7 +9,8 @@ use treex::config::{Config, config_path};
 use treex::tmux::{self, Kind, Tmux};
 use treex::util::shell_quote;
 use treex::workspace::Workspace;
-use treex::{git, i18n, tr, ui};
+use treex::i18n::Lang;
+use treex::{git, hooks, i18n, tr, ui};
 
 const BANNER: &str = r#"
                __
@@ -35,6 +36,12 @@ struct Cli {
     toggle_shell: bool,
     #[arg(long, hide = true)]
     pane: Option<String>,
+    /// Choose the interface language (English / Português) again
+    #[arg(long)]
+    setup: bool,
+    /// (internal) called by the claude hooks: records the state on the pane
+    #[arg(long, hide = true)]
+    hook: Option<String>,
 }
 
 fn main() {
@@ -46,6 +53,20 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(state) = &cli.hook {
+        hooks::run_hook(state);
+        return Ok(());
+    }
+    // First run (or --setup): pick the language before anything is shown.
+    if cli.setup || (!cli.inner && !cli.toggle_shell && !config_path().exists()) {
+        let lang = ask_language();
+        Config::save_lang(lang.code())?;
+        if cli.setup {
+            i18n::set(lang);
+            println!("{}", tr!("saved in {}", config_path().display()));
+            return Ok(());
+        }
+    }
     // Pick the language before surfacing config errors, so those are translated too.
     let cfg = Config::load();
     i18n::set(i18n::resolve(cfg.as_ref().map(|c| c.lang.as_str()).unwrap_or("")));
@@ -59,7 +80,7 @@ fn run() -> Result<()> {
             .pane
             .or_else(|| std::env::var("TMUX_PANE").ok())
             .with_context(|| tr!("missing --pane"))?;
-        let ws = Workspace::from_pane(Tmux::default(), &pane, cfg.sidebar_width, cfg.claude_cmd.clone())?;
+        let ws = Workspace::from_pane(Tmux::default(), &pane, cfg.sidebar_width, claude_command(&cfg))?;
         return ws.toggle_shell();
     }
 
@@ -73,6 +94,34 @@ fn run() -> Result<()> {
         run_tui(cfg, root)
     } else {
         bootstrap(&root)
+    }
+}
+
+/// Claude command with the state hooks (writes the hooks settings file).
+fn claude_command(cfg: &Config) -> String {
+    let settings = if cfg.claude_hooks {
+        std::env::current_exe().ok().and_then(|exe| hooks::write_settings(&exe).ok())
+    } else {
+        None
+    };
+    hooks::claude_command(cfg, settings.as_deref())
+}
+
+/// Ask for the UI language on the terminal. English when there is no terminal or the
+/// answer isn't 2.
+fn ask_language() -> Lang {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Lang::En;
+    }
+    println!("{BANNER}");
+    print!("Language / Idioma\n  1) English\n  2) Português\n[1]: ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    match answer.trim() {
+        "2" => Lang::PtBr,
+        a => Lang::parse(a).unwrap_or(Lang::En),
     }
 }
 
@@ -142,7 +191,7 @@ fn run_tui(cfg: Config, root: PathBuf) -> Result<()> {
         session,
         tui_pane,
         sidebar_width: cfg.sidebar_width,
-        claude_cmd: cfg.claude_cmd.clone(),
+        claude_cmd: claude_command(&cfg),
     };
     let mut app = App::new(cfg, root, ws);
 

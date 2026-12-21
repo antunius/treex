@@ -50,6 +50,8 @@ Se quiser um comando ainda mais curto, crie um alias: `alias tx=treex`.
 
 Dentro de qualquer repositório git, rode `treex` (ou `treex --repo <path>`).
 
+Na primeira execução, o `treex` pergunta o idioma (English ou Português). Rode `treex --setup` para escolher de novo.
+
 ### Na lista (esquerda)
 
 No topo da lista fica o item **`+ nova worktree`**: Enter ou clique nele cria uma worktree nova (nome da branch e depois a base, que vem com `main`).
@@ -80,6 +82,7 @@ Outras teclas da lista:
 | `Tab` `→` | entra direto no terminal da worktree |
 | `t` | alterna claude ⇄ shell no painel direito |
 | `n` | nova worktree |
+| `w` | pula para o próximo agente que precisa de você (esperando primeiro, depois terminado e ainda não visto) |
 | `r` | atualiza o status git |
 | `q` | sai (detach); tudo continua rodando, e `treex` volta ao mesmo ponto |
 | `Q` | encerra a sessão inteira, matando todos os claudes |
@@ -94,12 +97,21 @@ Outras teclas da lista:
 O mouse funciona: clicar num lado muda o foco.
 
 Legenda da lista:
-- `●` / `○`: claude rodando / parado (numa worktree: pelo menos um dos agentes está rodando).
+- `⠹` (girando, amarelo): o claude está trabalhando.
+- `!` (vermelho): o claude está esperando você (aprovação de ferramenta ou pergunta).
+- `●` verde forte: terminou e você ainda não viu; verde fraco: terminou ou ocioso, já visto.
+- `●` azul fraco: claude rodando sem status (aberto antes dos hooks; `R` reinicia com eles).
+- `○`: sem claude, ou o claude parou.
+- `1m`, `23s`: há quanto tempo o claude está no estado atual.
+- A linha da worktree mostra o agente que mais precisa de você; cada linha de agente mostra o próprio estado.
 - `2/3 agentes`: a worktree tem vários agentes, 2 deles ainda rodando.
 - `◀`: worktree que está no painel direito.
 - `3M`: arquivos modificados.
-- `↑2 ↓1`: commits à frente / atrás do upstream.
+- `main↑2↓1`: commits à frente / atrás da base de onde a worktree saiu (a branch padrão quando nenhuma foi guardada).
+- `⇡2 ⇣1`: commits à frente / atrás do upstream.
 - `$`: a worktree tem um shell aberto.
+
+O cabeçalho conta os agentes esperando (`1!`), terminados sem ver (`1●`) e trabalhando (`1⠹`). Abaixo da lista, o status da worktree selecionada aparece por extenso.
 
 ### Agentes em paralelo
 
@@ -123,6 +135,7 @@ A linha mostra se o agente está rodando e o título que o claude deu ao termina
 lang = "en"              # en | pt-BR
 ide = "intellij"         # intellij | vscode | cursor | "zed {path}"
 claude_cmd = "claude"    # ex.: "claude --continue"
+claude_hooks = true      # hooks de status no claude (via --settings)
 worktrees_dir = ""       # vazio = <pai-do-repo>/<repo>-wt/<branch>
 copy_files = [".env"]    # copiados do repo principal para cada nova worktree
 sidebar_width = 30
@@ -132,6 +145,7 @@ sidebar_width = 30
 
 A interface vem em inglês por padrão. Para usar em português:
 
+- rode `treex --setup` e escolha Português,
 - coloque `lang = "pt-BR"` na config, ou
 - rode com `TREEX_LANG=pt-BR treex`. A variável de ambiente tem prioridade sobre a config.
 
@@ -142,6 +156,8 @@ A barra de status do tmux pega o idioma quando a sessão é criada.
 - **Servidor tmux próprio:** o `treex` usa um socket só dele (`tmux -L treex`), então não interfere no seu tmux. Cada repositório tem uma sessão `treex-<repo>`.
 - **Painéis por worktree:** cada worktree tem panes `claude` (um por agente) e um `shell`, todos em janelas escondidas. Ao selecionar uma worktree, o pane dela é trocado de lugar (`swap-pane`) com o que está no painel direito. Nenhum processo é reiniciado, só muda de lugar.
 - **Rótulos nos panes:** cada pane é marcado com as opções `@treex_kind`, `@treex_path` e `@treex_wt`, mais `@treex_agent` nos agentes a partir do 2. Por isso a TUI redescobre o estado ao ser reaberta.
+- **Status do claude:** o `treex` inicia o claude com `--settings ~/.config/treex/claude-hooks.json`. Esse arquivo adiciona hooks (`UserPromptSubmit`, `Notification`, `Stop`…) que rodam `treex --hook <estado>`, o que marca o próprio pane do claude com `@treex_state`. Seus hooks em `~/.claude` continuam valendo.
+- **Base de cada worktree:** quando a worktree cria a branch, a base fica em `git config branch.<branch>.treexBase` e é usada no `↑↓`.
 - **Quando o claude encerra:** o pane se marca com `@treex_exited` e fica com um shell no diretório da worktree. Rode `claude` de novo ali (ele volta a aparecer como rodando) ou aperte `R`.
 
 Para debug, `tmux -L treex attach` acessa a sessão diretamente. As variáveis de ambiente `TREEX_SOCKET` e `TREEX_CONFIG` permitem isolar testes.

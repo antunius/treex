@@ -117,6 +117,9 @@ impl Workspace {
             Some(p) => {
                 self.tmux.respawn_pane(&p.id, path, self.command_for(kind).as_deref())?;
                 let _ = self.tmux.unset_pane_option(&p.id, "@treex_exited");
+                // the old hook state belongs to the process that was killed
+                let _ = self.tmux.unset_pane_option(&p.id, "@treex_state");
+                let _ = self.tmux.unset_pane_option(&p.id, "@treex_state_at");
                 Ok(p.id)
             }
             None => self.ensure_pane(path, name, kind),
