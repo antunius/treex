@@ -4,6 +4,7 @@ use crate::git::{self, Status, Worktree};
 use crate::hooks::{ClaudeState, now_secs};
 use crate::launch;
 use crate::tmux::{Kind, MAIN_AGENT};
+use crate::util::truncate_middle;
 use crate::workspace::Workspace;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -29,6 +30,10 @@ pub struct Agent {
     /// State reported by the claude hooks, and when it changed (unix secs).
     pub state: Option<ClaudeState>,
     pub state_at: Option<u64>,
+    /// What claude last said or asked.
+    pub note: String,
+    /// tmux pane id.
+    pub pane: String,
 }
 
 impl Agent {
@@ -41,7 +46,7 @@ impl Agent {
 /// How much an agent's state needs the user: higher first.
 fn urgency(s: Option<ClaudeState>) -> u8 {
     match s {
-        Some(ClaudeState::Waiting) => 4,
+        Some(s) if s.blocked() => 4,
         Some(ClaudeState::Working) => 3,
         Some(ClaudeState::Done) => 2,
         Some(ClaudeState::Idle) => 1,
@@ -79,21 +84,15 @@ pub enum Entry {
     Agent(usize, Kind),
 }
 
-impl Entry {
-    /// Lines the item takes in the list.
-    pub fn height(self) -> u16 {
-        match self {
-            Entry::Agent(..) => 1,
-            _ => 2,
-        }
-    }
-}
-
-/// The list items for `rows`: "+ new", then each worktree followed by its agents when
-/// it has two or more.
-pub fn entries(rows: &[Row]) -> Vec<Entry> {
+/// The list items for the `rows` whose name contains `filter`: "+ new", then each worktree
+/// followed by its agents when it has two or more.
+pub fn entries(rows: &[Row], filter: &str) -> Vec<Entry> {
+    let filter = filter.to_lowercase();
     let mut v = vec![Entry::New];
     for (i, r) in rows.iter().enumerate() {
+        if !r.wt.name().to_lowercase().contains(&filter) {
+            continue;
+        }
         v.push(Entry::Wt(i));
         if r.agents.len() > 1 {
             v.extend(r.agents.iter().map(|a| Entry::Agent(i, a.kind)));
@@ -157,29 +156,52 @@ pub fn menu_items(wt: &Worktree, has_agent: bool) -> Vec<MenuItem> {
     if wt.prunable {
         return vec![Delete];
     }
-    let mut v = vec![Claude, Shell, NewAgent];
+    let mut v = vec![Claude, Shell, Ide, NewAgent, RestartClaude];
     if has_agent {
         v.push(CloseAgent);
     }
-    v.extend([Ide, Pull, Fetch, RestartClaude, CopyPath, Finder]);
+    v.extend([Pull, Fetch, CopyPath, Finder]);
     if !wt.is_main {
         v.push(Delete);
     }
     v
 }
 
+/// Menu lines in at most `height` rows: `None` is a separator between groups (open, agents,
+/// worktree, delete). Separators go first when space is short, then the list scrolls to keep
+/// `sel` visible.
+pub fn menu_rows(items: &[MenuItem], sel: usize, height: usize) -> Vec<Option<MenuItem>> {
+    use MenuItem::*;
+    let mut rows = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 && matches!(item, NewAgent | Pull | Delete) {
+            rows.push(None);
+        }
+        rows.push(Some(*item));
+    }
+    if rows.len() <= height {
+        return rows;
+    }
+    let start = (sel + 1).saturating_sub(height);
+    items.iter().skip(start).take(height).copied().map(Some).collect()
+}
+
+/// First line of item `index` inside the list area, when the list is scrolled by `offset`.
+pub fn item_top(index: usize, offset: usize, heights: &[u16]) -> u16 {
+    heights.iter().take(index).skip(offset).sum()
+}
+
 /// List index under screen row `y`, or None outside `area` or past the last item.
-/// `offset` is the first item shown.
-pub fn entry_at(y: u16, area: Rect, offset: usize, entries: &[Entry]) -> Option<usize> {
+pub fn row_at(y: u16, area: Rect, offset: usize, heights: &[u16]) -> Option<usize> {
     if y < area.y || y >= area.y + area.height {
         return None;
     }
-    let mut top = area.y;
-    for (i, e) in entries.iter().enumerate().skip(offset) {
-        top += e.height();
-        if y < top {
+    let mut line = y - area.y;
+    for (i, h) in heights.iter().enumerate().skip(offset) {
+        if line < *h {
             return Some(i);
         }
+        line -= h;
     }
     None
 }
@@ -191,11 +213,14 @@ pub enum Mode {
     Menu { wt: Worktree, agent: Kind, has_agent: bool, sel: usize },
     NewBranch(String),
     NewBase { branch: String, input: String },
-    ConfirmDelete(Worktree),
-    ConfirmForce(Worktree),
+    /// `risks`: what goes away with the worktree. `force`: it has uncommitted changes.
+    ConfirmDelete { wt: Worktree, risks: Vec<String>, force: bool },
     ConfirmBranch(String),
     ConfirmClose(Worktree, Kind),
     ConfirmQuitAll,
+    /// Typing into `App::filter`.
+    Filter,
+    Help,
 }
 
 /// (label for the message, result) of a background git job.
@@ -210,6 +235,7 @@ pub struct App {
     pub rows: Vec<Row>,
     /// What the list shows, built from `rows`; `list` selects into it.
     pub entries: Vec<Entry>,
+    pub filter: String,
     pub list: ListState,
     pub mode: Mode,
     pub message: Option<(String, bool)>,
@@ -217,7 +243,10 @@ pub struct App {
     pub shown: Option<(PathBuf, Kind)>,
     /// Filled in by ui::draw, used for mouse hit-testing.
     pub list_area: Rect,
+    /// Height of each list item; filled in by ui::draw.
+    pub heights: Vec<u16>,
     pub menu_area: Option<Rect>,
+    pub menu_rows: Vec<Option<MenuItem>>,
     last_kind: HashMap<PathBuf, Kind>,
     pending_show: Option<Instant>,
     last_refresh: Instant,
@@ -229,6 +258,11 @@ pub struct App {
     last_status: Instant,
     /// When each agent was last in the slot (unix secs): a `Done` after that is unseen.
     last_seen: HashMap<(PathBuf, Kind), u64>,
+    window_width: Option<u16>,
+    /// Queue and alert last published to tmux.
+    published: (Vec<String>, String),
+    /// An agent out of sight started to need the user: the main loop rings and clears this.
+    pub ring: bool,
     pub quit: bool,
 }
 
@@ -247,12 +281,15 @@ impl App {
             ws,
             rows: Vec::new(),
             entries: vec![Entry::New],
+            filter: String::new(),
             list: ListState::default(),
             mode: Mode::Normal,
             message: None,
             shown: None,
             list_area: Rect::default(),
+            heights: Vec::new(),
             menu_area: None,
+            menu_rows: Vec::new(),
             last_kind: HashMap::new(),
             pending_show: None,
             last_refresh: Instant::now(),
@@ -263,11 +300,16 @@ impl App {
             status_busy: false,
             last_status: Instant::now(),
             last_seen: HashMap::new(),
+            window_width: None,
+            published: (Vec::new(), String::new()),
+            ring: false,
             quit: false,
         };
+        app.window_width = app.ws.window_width();
         app.refresh();
+        app.ring = false; // whoever was already waiting is not news
         app.refresh_status();
-        // Reattaching: select whatever is already in the slot. Fresh start: show main.
+        // Reattaching: select whatever is already in the slot. Fresh start: select main.
         app.list.select(Some(if app.rows.is_empty() { 0 } else { 1 }));
         if let Some((p, k)) = app.shown.clone() {
             app.select_target(&p, Some(k));
@@ -302,11 +344,6 @@ impl App {
         self.selected_row_index().and_then(|i| self.rows.get(i))
     }
 
-    fn selected_mut(&mut self) -> Option<&mut Row> {
-        let i = self.selected_row_index()?;
-        self.rows.get_mut(i)
-    }
-
     /// The agent the claude actions act on for the selected item: the agent row itself,
     /// else the agent last shown for that worktree, else agent 1.
     fn target_agent(&self) -> Kind {
@@ -317,6 +354,8 @@ impl App {
             .and_then(|r| self.last_kind.get(&r.wt.path))
             .copied()
             .filter(|k| k.agent().is_some())
+            // agent 1 may have been closed while others live on
+            .or_else(|| self.selected()?.agents.first().map(|a| a.kind))
             .unwrap_or(MAIN_AGENT)
     }
 
@@ -333,7 +372,7 @@ impl App {
     fn rebuild_entries(&mut self) {
         let key = self.selection_key();
         let was_new = self.on_new_item();
-        self.entries = entries(&self.rows);
+        self.entries = entries(&self.rows, &self.filter);
         match key {
             Some((p, k)) if !was_new => self.select_target(&p, k),
             _ => {}
@@ -360,6 +399,11 @@ impl App {
             Err(e) => return self.error(e),
         };
         let panes = self.ws.panes().unwrap_or_default();
+        let states: HashMap<(PathBuf, Kind), Option<ClaudeState>> = self
+            .rows
+            .iter()
+            .flat_map(|r| r.agents.iter().map(|a| ((r.wt.path.clone(), a.kind), a.live_state())))
+            .collect();
         let mut old: HashMap<PathBuf, Option<Status>> =
             self.rows.drain(..).map(|r| (r.wt.path, r.status)).collect();
         fn mine<'a>(panes: &'a [crate::tmux::Pane], p: &'a PathBuf) -> impl Iterator<Item = &'a crate::tmux::Pane> {
@@ -376,6 +420,8 @@ impl App {
                         title: x.title.clone(),
                         state: x.state,
                         state_at: x.state_at,
+                        note: x.note.clone(),
+                        pane: x.id.clone(),
                     })
                     .collect();
                 agents.sort_by_key(|a| a.kind.agent());
@@ -388,6 +434,7 @@ impl App {
                 }
             })
             .collect();
+        let shown_before = self.shown.take();
         self.shown = self
             .ws
             .slot()
@@ -400,6 +447,82 @@ impl App {
             self.last_seen.insert((p.clone(), *k), now_secs());
         }
         self.rebuild_entries();
+        // The jump key swaps the slot from outside: bring the selection along.
+        if let (Some((old, _)), Some((new, k))) = (shown_before.clone(), self.shown.clone()) {
+            if shown_before != self.shown && (old != new || k.agent().is_some()) {
+                self.select_target(&new, Some(k));
+            }
+        }
+        self.announce(&states);
+    }
+
+    /// Agents that need the user, in the order to visit them: blocked first, then finished and
+    /// unseen; the longest wait first in each group.
+    fn attention(&self) -> Vec<(&Row, &Agent)> {
+        let mut v: Vec<(&Row, &Agent)> = self
+            .rows
+            .iter()
+            .flat_map(|r| r.agents.iter().map(move |a| (r, a)))
+            .filter(|(r, a)| a.live_state().is_some_and(ClaudeState::blocked) || self.unseen(&r.wt.path, a))
+            .collect();
+        v.sort_by_key(|(_, a)| (a.live_state() == Some(ClaudeState::Done), a.state_at));
+        v
+    }
+
+    /// Tell the user, wherever they are, who needs them: the status bar names the first one,
+    /// the jump key gets the queue, and a newcomer rings the bell. `before`: previous states.
+    fn announce(&mut self, before: &HashMap<(PathBuf, Kind), Option<ClaudeState>>) {
+        let queue = self.attention();
+        let ids: Vec<String> = queue.iter().map(|(_, a)| a.pane.clone()).collect();
+        // whatever is in the slot is already in view
+        let away: Vec<&(&Row, &Agent)> = queue
+            .iter()
+            .filter(|(r, a)| self.shown.as_ref().is_none_or(|(p, k)| (p, *k) != (&r.wt.path, a.kind)))
+            .collect();
+        let ring = away.iter().any(|(r, a)| {
+            before.get(&(r.wt.path.clone(), a.kind)).copied().flatten() != a.live_state()
+        });
+        let alert = away.first().map_or(String::new(), |(r, a)| {
+            let more = if away.len() > 1 { format!(" +{}", away.len() - 1) } else { String::new() };
+            let agent = a.kind.agent().filter(|n| *n > 1).map_or(String::new(), |n| format!(" {n}"));
+            let name = truncate_middle(&r.wt.name(), 18);
+            let why = a.live_state().map(ClaudeState::describe).unwrap_or_default();
+            let key = tr!("{} goes", self.cfg.jump_key());
+            // tmux expands `#` in the status bar
+            format!("{name}{agent} {why}{more} · {key}").replace('#', "##")
+        });
+        self.ring |= ring;
+        if self.published != (ids.clone(), alert.clone()) {
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let _ = self.ws.set_queue(&refs);
+            let _ = self.ws.tmux.set_session_option(&self.ws.session, "@treex_alert", &alert);
+            self.published = (ids, alert);
+        }
+    }
+
+    /// How many worktrees the filter lets through.
+    pub fn matches(&self) -> usize {
+        self.entries.iter().filter(|e| matches!(e, Entry::Wt(_))).count()
+    }
+
+    fn set_filter(&mut self, filter: String) {
+        self.filter = filter;
+        self.rebuild_entries();
+        // Land on a match, not on "+ new worktree".
+        if self.on_new_item() && !self.filter.is_empty() && self.entries.len() > 1 {
+            self.list.select(Some(1));
+        }
+        self.pending_show = Some(Instant::now());
+    }
+
+    /// tmux scales both panes when the terminal is resized: restore the list's width.
+    /// Dragging the border keeps the window width, so that is left alone.
+    pub fn on_resize(&mut self) {
+        let width = self.ws.window_width();
+        if width != self.window_width {
+            self.window_width = width;
+            self.ws.fit_sidebar();
+        }
     }
 
     /// Recompute git status of every worktree in a background thread (one run at a time).
@@ -437,36 +560,14 @@ impl App {
         row.agents.iter().any(|a| self.unseen(&row.wt.path, a))
     }
 
-    /// Select the next agent that needs the user (waiting first, then done and unseen),
-    /// after the selected item, and show it.
+    /// Show the next agent that needs the user.
     fn next_attention(&mut self) {
-        let cur = self.sel_index();
-        let n = self.entries.len();
-        // (entry index, row, agent) of every agent, in list order starting after `cur`
-        let mut cands: Vec<(usize, usize, Kind)> = Vec::new();
-        for d in 1..n {
-            let e = (cur + d) % n;
-            match self.entries[e] {
-                Entry::Wt(i) if self.rows[i].agents.len() <= 1 => {
-                    cands.extend(self.rows[i].agents.first().map(|a| (e, i, a.kind)));
-                }
-                Entry::Agent(i, k) => cands.push((e, i, k)),
-                _ => {}
-            }
-        }
-        let agent = |&(_, i, k): &(usize, usize, Kind)| self.rows[i].agents.iter().find(|a| a.kind == k);
-        let pick = cands
-            .iter()
-            .find(|c| agent(c).is_some_and(|a| a.live_state() == Some(ClaudeState::Waiting)))
-            .or_else(|| cands.iter().find(|c| agent(c).is_some_and(|a| self.unseen(&self.rows[c.1].wt.path, a))))
-            .copied();
-        match pick {
-            Some((e, _, k)) => {
-                self.list.select(Some(e));
-                self.pending_show = None;
-                self.show_selected(Some(k));
-            }
-            None => self.info(tr!("no agent is waiting for you")),
+        self.pending_show = None;
+        self.refresh();
+        match self.ws.jump_next() {
+            Ok(true) => self.refresh(),
+            Ok(false) => self.info(tr!("no agent is waiting for you")),
+            Err(e) => self.error(e),
         }
     }
 
@@ -491,7 +592,7 @@ impl App {
         if let Some(t) = self.pending_show {
             if t.elapsed() >= SHOW_DEBOUNCE {
                 self.pending_show = None;
-                self.show_selected(None);
+                self.browse();
             }
         }
         if self.last_refresh.elapsed() >= REFRESH_EVERY {
@@ -499,6 +600,24 @@ impl App {
         }
         if self.last_status.elapsed() >= STATUS_EVERY {
             self.refresh_status();
+        }
+    }
+
+    /// Show the selected item if it already has a pane. Moving through the list never starts a
+    /// claude; that takes an explicit action.
+    fn browse(&mut self) {
+        let Some(row) = self.selected() else { return };
+        let exists = |k: &Kind| match k {
+            Kind::Shell => row.shell,
+            k => row.agents.iter().any(|a| a.kind == *k),
+        };
+        let own = match self.selected_entry() {
+            Entry::Agent(_, k) => Some(k),
+            _ => self.last_kind.get(&row.wt.path).copied(),
+        };
+        let kind = [own, row.agents.first().map(|a| a.kind), Some(Kind::Shell)].into_iter().flatten().find(exists);
+        if let Some(kind) = kind {
+            self.show_selected(Some(kind));
         }
     }
 
@@ -529,22 +648,8 @@ impl App {
             Ok(()) => {
                 self.last_kind.insert(row.wt.path.clone(), kind);
                 self.shown = Some((row.wt.path.clone(), kind));
-                let mut added = false;
-                if let Some(r) = self.selected_mut() {
-                    match kind {
-                        Kind::Claude(_) if !r.agents.iter().any(|a| a.kind == kind) => {
-                            r.agents.push(Agent { kind, running: true, title: String::new(), state: None, state_at: None });
-                            r.agents.sort_by_key(|a| a.kind.agent());
-                            added = true;
-                        }
-                        Kind::Claude(_) => {}
-                        Kind::Shell => r.shell = true,
-                        Kind::Tui => {}
-                    }
-                }
-                if added {
-                    self.rebuild_entries();
-                }
+                // picks up the pane just started, if any
+                self.refresh();
                 true
             }
             Err(e) => {
@@ -618,13 +723,53 @@ impl App {
         }
     }
 
-    /// Enter / click on the selected list item.
+    /// Enter / click on the already selected item: go to its claude, starting it if needed.
     fn activate(&mut self) {
         if self.on_new_item() {
             self.start_new();
         } else {
-            self.open_menu();
+            self.enter(Some(self.target_agent()));
         }
+    }
+
+    /// Check what would be lost and ask, or refuse when git would.
+    fn ask_delete(&mut self, wt: Worktree) -> Mode {
+        // Decide on fresh data: the lock or the agents may have changed since the last refresh.
+        self.refresh();
+        let row = self.rows.iter().find(|r| r.wt.path == wt.path);
+        let running = |s: Option<ClaudeState>, want: bool| {
+            let agents = row.map_or(&[][..], |r| r.agents.as_slice()).iter();
+            agents.filter(|a| a.running && (a.state == s) == want).count()
+        };
+        let working = running(Some(ClaudeState::Working), true);
+        let others = running(Some(ClaudeState::Working), false);
+        let wt = row.map_or(wt, |r| r.wt.clone());
+        if wt.is_main {
+            self.error(tr!("the main worktree can't be deleted"));
+            return Mode::Normal;
+        }
+        if wt.locked {
+            self.error(tr!("{} is locked. Run `git worktree unlock` first", wt.name()));
+            return Mode::Normal;
+        }
+        let mut risks = Vec::new();
+        if working > 0 {
+            risks.push(tr!("claudes working, will be stopped: {}", working));
+        }
+        if others > 0 {
+            risks.push(tr!("claude sessions that will be closed: {}", others));
+        }
+        let changed = if wt.prunable { 0 } else { git::status(&wt.path).map_or(0, |s| s.changed) };
+        if changed > 0 {
+            risks.push(tr!("uncommitted files lost: {}", changed));
+        }
+        if wt.branch.is_none() && !wt.prunable {
+            let n = git::orphan_commits(&wt.path);
+            if n > 0 {
+                risks.push(tr!("commits on no branch, lost: {}", n));
+            }
+        }
+        Mode::ConfirmDelete { wt, risks, force: changed > 0 }
     }
 
     fn spawn_job(&mut self, label: String, job: impl FnOnce() -> anyhow::Result<String> + Send + 'static) {
@@ -699,8 +844,7 @@ impl App {
                     self.error(e);
                 }
             }
-            MenuItem::Delete if wt.is_main => self.error(tr!("the main worktree can't be deleted")),
-            MenuItem::Delete => return Mode::ConfirmDelete(wt),
+            MenuItem::Delete => return self.ask_delete(wt),
         }
         Mode::Normal
     }
@@ -725,28 +869,35 @@ impl App {
 
     pub fn on_mouse(&mut self, ev: MouseEvent) {
         match (&self.mode, ev.kind) {
-            (Mode::Menu { wt, agent, has_agent, .. }, MouseEventKind::Down(MouseButton::Left)) => {
+            (Mode::Menu { wt, agent, .. }, MouseEventKind::Down(MouseButton::Left)) => {
                 let (wt, agent) = (wt.clone(), *agent);
-                let items = menu_items(&wt, *has_agent);
                 let hit = self.menu_area.and_then(|a| {
                     let inside = ev.column >= a.x && ev.column < a.x + a.width && ev.row > a.y && ev.row < a.y + a.height - 1;
                     inside.then(|| (ev.row - a.y - 1) as usize)
                 });
-                self.mode = match hit.and_then(|i| items.get(i).copied()) {
-                    Some(item) => self.run_item(item, wt, agent),
+                self.mode = match hit.map(|i| self.menu_rows.get(i).copied().flatten()) {
+                    // a separator: keep the menu open
+                    Some(None) => return,
+                    Some(Some(item)) => self.run_item(item, wt, agent),
                     None => Mode::Normal,
                 };
             }
-            (Mode::Normal, MouseEventKind::Down(MouseButton::Left)) => {
-                if let Some(i) = entry_at(ev.row, self.list_area, self.list.offset(), &self.entries) {
+            (Mode::Help, MouseEventKind::Down(_)) => self.mode = Mode::Normal,
+            (Mode::Normal | Mode::Filter, MouseEventKind::Down(b @ (MouseButton::Left | MouseButton::Right))) => {
+                if let Some(i) = row_at(ev.row, self.list_area, self.list.offset(), &self.heights) {
                     self.message = None;
+                    self.mode = Mode::Normal;
                     let changed = i != self.sel_index();
                     self.list.select(Some(i));
-                    if changed && i > 0 {
+                    if b == MouseButton::Right {
+                        self.open_menu();
+                    } else if changed && i > 0 {
+                        // first click looks, second one enters
                         self.pending_show = None;
-                        self.show_selected(None);
+                        self.browse();
+                    } else {
+                        self.activate();
                     }
-                    self.activate();
                 }
             }
             (Mode::Normal, MouseEventKind::ScrollDown) => self.move_by(1),
@@ -819,21 +970,39 @@ impl App {
                 }
                 _ => Mode::NewBase { branch, input },
             },
-            Mode::ConfirmDelete(wt) => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('s') => {
-                    let dirty = git::status(&wt.path).map(|s| s.changed > 0).unwrap_or(false);
-                    if dirty {
-                        Mode::ConfirmForce(wt)
-                    } else {
-                        self.delete(&wt, false)
-                    }
+            Mode::ConfirmDelete { wt, risks, force } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('s') if !force => self.delete(&wt, false),
+                KeyCode::Char('D') if force => self.delete(&wt, true),
+                c if cancels(c) => Mode::Normal,
+                _ => Mode::ConfirmDelete { wt, risks, force },
+            },
+            Mode::Filter => match key.code {
+                KeyCode::Esc => {
+                    self.set_filter(String::new());
+                    Mode::Normal
                 }
-                _ => Mode::Normal,
+                KeyCode::Enter => Mode::Normal,
+                KeyCode::Down => {
+                    self.move_by(1);
+                    Mode::Filter
+                }
+                KeyCode::Up => {
+                    self.move_by(-1);
+                    Mode::Filter
+                }
+                KeyCode::Backspace => {
+                    let mut f = self.filter.clone();
+                    f.pop();
+                    self.set_filter(f);
+                    Mode::Filter
+                }
+                KeyCode::Char(c) => {
+                    self.set_filter(format!("{}{c}", self.filter));
+                    Mode::Filter
+                }
+                _ => Mode::Filter,
             },
-            Mode::ConfirmForce(wt) => match key.code {
-                KeyCode::Char('D') => self.delete(&wt, true),
-                _ => Mode::Normal,
-            },
+            Mode::Help => Mode::Normal,
             Mode::ConfirmBranch(branch) => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('s') | KeyCode::Char('D') => {
                     let force = key.code == KeyCode::Char('D');
@@ -847,21 +1016,25 @@ impl App {
                     }
                     Mode::Normal
                 }
-                _ => Mode::Normal,
+                c if cancels(c) => Mode::Normal,
+                _ => Mode::ConfirmBranch(branch),
             },
-            Mode::ConfirmClose(wt, agent) => {
-                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('s')) {
+            Mode::ConfirmClose(wt, agent) => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('s') => {
                     self.close_agent(&wt, agent);
+                    Mode::Normal
                 }
-                Mode::Normal
-            }
+                c if cancels(c) => Mode::Normal,
+                _ => Mode::ConfirmClose(wt, agent),
+            },
             Mode::ConfirmQuitAll => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('s') => {
                     let _ = self.ws.tmux.kill_session(&self.ws.session);
                     self.quit = true;
                     Mode::Normal
                 }
-                _ => Mode::Normal,
+                c if cancels(c) => Mode::Normal,
+                _ => Mode::ConfirmQuitAll,
             },
         };
     }
@@ -873,7 +1046,11 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::Home | KeyCode::Char('g') => self.select_index(0),
             KeyCode::End | KeyCode::Char('G') => self.select_index(self.entries.len() - 1),
-            KeyCode::Enter | KeyCode::Char(' ') => self.activate(),
+            KeyCode::Enter => self.activate(),
+            KeyCode::Char('m') | KeyCode::Char(' ') => self.open_menu(),
+            KeyCode::Char('/') => self.mode = Mode::Filter,
+            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Esc if !self.filter.is_empty() => self.set_filter(String::new()),
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') if self.on_new_item() => self.start_new(),
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.enter(None),
             KeyCode::Char('t') => {
@@ -919,6 +1096,7 @@ impl App {
             return self.error(e);
         }
         let copied = git::copy_files(&self.root, &dir, &self.cfg.copy_files).unwrap_or_default();
+        self.filter.clear();
         self.refresh();
         self.refresh_status();
         // git may report the canonical path; match on that.
@@ -931,7 +1109,7 @@ impl App {
     }
 
     fn delete(&mut self, wt: &Worktree, force: bool) -> Mode {
-        let _ = self.ws.kill_worktree(&wt.path);
+        // git first: if it refuses, the agents keep running.
         let res = if wt.prunable {
             git::remove_worktree(&self.root, &wt.path, true).or_else(|_| {
                 std::process::Command::new("git")
@@ -945,6 +1123,9 @@ impl App {
         } else {
             git::remove_worktree(&self.root, &wt.path, force)
         };
+        if res.is_ok() {
+            let _ = self.ws.kill_worktree(&wt.path);
+        }
         self.refresh();
         if self.shown.is_none() && !self.on_new_item() {
             self.pending_show = Some(Instant::now());
@@ -965,12 +1146,17 @@ impl App {
     }
 }
 
+/// Keys that dismiss a confirmation. Anything else is ignored, so a stray key does nothing.
+fn cancels(key: KeyCode) -> bool {
+    matches!(key, KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn wt(is_main: bool, prunable: bool) -> Worktree {
-        Worktree { path: "/x".into(), head: String::new(), branch: Some("b".into()), is_main, prunable }
+        Worktree { path: "/x".into(), head: String::new(), branch: Some("b".into()), is_main, prunable, locked: false }
     }
 
     #[test]
@@ -995,7 +1181,7 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), items.len());
         // and none clash with list-only keys
-        for k in ['j', 'k', 'g', 'G', 'l', 't', 'n', 'q', 'Q', 'r', 'h', 'w'] {
+        for k in ['j', 'k', 'g', 'G', 'l', 't', 'n', 'q', 'Q', 'r', 'h', 'w', 'm', '/', '?'] {
             assert!(!keys.contains(&k), "key {k} clashes");
         }
     }
@@ -1004,14 +1190,16 @@ mod tests {
         Row {
             wt: wt(false, false),
             status: None,
-            agents: agents.iter().map(|n| Agent { kind: Kind::Claude(*n), running: true, title: String::new(), state: None, state_at: None }).collect(),
+            agents: agents.iter().map(|n| Agent { kind: Kind::Claude(*n), running: true, title: String::new(), state: None, state_at: None, note: String::new(), pane: String::new() }).collect(),
             shell: false,
         }
     }
 
     #[test]
     fn agents_get_rows_only_when_there_are_several() {
-        let e = entries(&[row(&[1]), row(&[1, 3]), row(&[])]);
+        let e = entries(&[row(&[1]), row(&[1, 3]), row(&[])], "");
+        assert_eq!(entries(&[row(&[1])], "zzz"), vec![Entry::New]);
+        assert_eq!(entries(&[row(&[1])], "B").len(), 2);
         assert_eq!(
             e,
             vec![
@@ -1026,20 +1214,27 @@ mod tests {
     }
 
     #[test]
-    fn entry_at_maps_mixed_heights() {
-        // New (2 lines), Wt (2), Agent (1), Agent (1), Wt (2)
-        let e = entries(&[row(&[1, 2]), row(&[])]);
+    fn row_at_inverts_item_top() {
         let area = Rect::new(0, 1, 30, 10);
-        assert_eq!(entry_at(0, area, 0, &e), None); // header line above the list
-        assert_eq!(entry_at(1, area, 0, &e), Some(0));
-        assert_eq!(entry_at(2, area, 0, &e), Some(0));
-        assert_eq!(entry_at(3, area, 0, &e), Some(1));
-        assert_eq!(entry_at(5, area, 0, &e), Some(2));
-        assert_eq!(entry_at(6, area, 0, &e), Some(3));
-        assert_eq!(entry_at(7, area, 0, &e), Some(4));
-        assert_eq!(entry_at(8, area, 0, &e), Some(4));
-        assert_eq!(entry_at(9, area, 0, &e), None); // past the last item
-        assert_eq!(entry_at(1, area, 2, &e), Some(2)); // scrolled
-        assert_eq!(entry_at(11, area, 0, &e), None);
+        let heights = [1, 2, 3, 2, 2, 3];
+        assert_eq!(row_at(0, area, 0, &heights), None); // header line above the list
+        assert_eq!(row_at(1, area, 0, &heights), Some(0));
+        assert_eq!(row_at(6, area, 0, &heights), Some(2)); // third line of a waiting agent
+        assert_eq!(row_at(5, area, 5, &heights), None); // past the last item
+        assert_eq!(row_at(11, area, 0, &heights), None);
+        for offset in [0, 1, 3] {
+            for i in offset..offset + 3 {
+                assert_eq!(row_at(area.y + item_top(i, offset, &heights), area, offset, &heights), Some(i));
+            }
+        }
+    }
+
+    #[test]
+    fn menu_drops_separators_then_scrolls_when_short() {
+        let items = menu_items(&wt(false, false), true);
+        assert_eq!(menu_rows(&items, 0, 20).iter().filter(|r| r.is_none()).count(), 3);
+        let tight = menu_rows(&items, 0, items.len());
+        assert!(tight.len() == items.len() && tight.iter().all(Option::is_some));
+        assert_eq!(menu_rows(&items, items.len() - 1, 4).last(), Some(&Some(MenuItem::Delete)));
     }
 }

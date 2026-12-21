@@ -359,3 +359,135 @@ fn hook_state_is_recorded_on_the_pane() {
     let _ = t.run(&["kill-server"]);
     result.unwrap();
 }
+
+#[test]
+fn browsing_never_starts_claude_and_failed_delete_keeps_it() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use treex::app::{App, Mode};
+    if !treex::tmux::installed() {
+        return;
+    }
+    let (_tmp, repo) = temp_repo();
+    for b in ["a", "b"] {
+        git::add_worktree(&repo, &repo.parent().unwrap().join(b), b, "main").unwrap();
+    }
+    let wt_a = repo.parent().unwrap().join("a").canonicalize().unwrap();
+    let t = Tmux::new(format!("treex-test-app-{}", std::process::id()));
+    let tui = t
+        .run(&["new-session", "-d", "-s", "a", "-x", "80", "-y", "24", "-P", "-F", "#{pane_id}", "sleep 600"])
+        .unwrap();
+    t.set_pane_option(&tui, "@treex_kind", "tui").unwrap();
+    let ws = Workspace { tmux: t.clone(), session: "a".into(), tui_pane: tui.clone(), sidebar_width: 30, claude_cmd: "sleep 600".into() };
+    let result = std::panic::catch_unwind(|| {
+        let mut app = App::new(Config::default(), repo.clone(), ws.clone());
+        let press = |app: &mut App, c: KeyCode| app.on_key(KeyEvent::new(c, KeyModifiers::NONE));
+        let settle = |app: &mut App| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            app.tick();
+        };
+        settle(&mut app);
+        press(&mut app, KeyCode::Char('j'));
+        settle(&mut app);
+        assert_eq!(app.selected().unwrap().wt.name(), "a");
+        assert_eq!(ws.panes().unwrap().len(), 1, "browsing started something");
+
+        press(&mut app, KeyCode::Enter);
+        assert!(ws.find_pane(&wt_a, Kind::Claude(1)).unwrap().is_some());
+
+        // the list keeps its width when the terminal grows
+        t.run(&["resize-window", "-t", &tui, "-x", "160"]).unwrap();
+        app.on_resize();
+        assert_eq!(t.run(&["display-message", "-p", "-t", &tui, "#{pane_width}"]).unwrap(), "30");
+
+        // locked after the confirmation opened: git refuses, the agent survives
+        press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(&app.mode, Mode::ConfirmDelete { risks, force: false, .. } if risks.len() == 1));
+        press(&mut app, KeyCode::Char('x')); // stray key: ignored
+        assert!(matches!(app.mode, Mode::ConfirmDelete { .. }));
+        sh(&repo, "git worktree lock ../a");
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.message.as_ref().unwrap().1);
+        assert!(ws.find_pane(&wt_a, Kind::Claude(1)).unwrap().is_some());
+
+        sh(&repo, "git worktree unlock ../a");
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(matches!(&app.mode, Mode::ConfirmBranch(b) if b == "a"));
+        assert!(ws.find_pane(&wt_a, Kind::Claude(1)).unwrap().is_none());
+        press(&mut app, KeyCode::Esc);
+
+        // filter by name, then clear
+        for c in ['/', 'b'] {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!((app.matches(), app.rows.len()), (1, 2));
+        assert_eq!(app.selected().unwrap().wt.name(), "b");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.matches(), 2);
+    });
+    let _ = t.run(&["kill-server"]);
+    result.unwrap();
+}
+
+#[test]
+fn jump_visits_agents_in_order_and_bell_rings_once() {
+    use treex::app::App;
+    use treex::hooks::{ClaudeState, record};
+    if !treex::tmux::installed() {
+        return;
+    }
+    let (_tmp, repo) = temp_repo();
+    let t = Tmux::new(format!("treex-test-jump-{}", std::process::id()));
+    let tui = t
+        .run(&["new-session", "-d", "-s", "j", "-x", "120", "-y", "30", "-P", "-F", "#{pane_id}", "sleep 600"])
+        .unwrap();
+    t.set_pane_option(&tui, "@treex_kind", "tui").unwrap();
+    let ws = Workspace { tmux: t.clone(), session: "j".into(), tui_pane: tui, sidebar_width: 30, claude_cmd: "sleep 600".into() };
+    let dir = repo.parent().unwrap().join("a");
+    git::add_worktree(&repo, &dir, "a", "main").unwrap();
+    let wt_a = dir.canonicalize().unwrap();
+    let result = std::panic::catch_unwind(|| {
+        // main has one agent, `a` has two
+        let main = ws.ensure_pane(&repo, "main", Kind::Claude(1)).unwrap();
+        let a1 = ws.ensure_pane(&wt_a, "a", Kind::Claude(1)).unwrap();
+        let a2 = ws.ensure_pane(&wt_a, "a", Kind::Claude(2)).unwrap();
+        let mut app = App::new(Config::default(), repo.clone(), ws.clone());
+        assert!(!ws.jump_next().unwrap(), "nobody waits yet");
+        ws.show(&repo, "main", Kind::Claude(1)).unwrap();
+        app.refresh();
+
+        // finished earlier, but a blocked agent goes first
+        record(&t, &a1, ClaudeState::Done, "ok; done;").unwrap();
+        record(&t, &a2, ClaudeState::Waiting, "Bash: ls").unwrap();
+        app.refresh();
+        assert!(std::mem::take(&mut app.ring));
+        let alert = || t.run(&["show-options", "-v", "-t", "j", "@treex_alert"]).unwrap();
+        assert!(alert().starts_with("a 2 needs permission +1"), "{}", alert());
+        app.refresh();
+        assert!(!app.ring, "same wait, no second bell");
+
+        // the late permission notification keeps the clock and the note
+        t.set_pane_option(&a2, "@treex_state_at", "100").unwrap();
+        record(&t, &a2, ClaudeState::Waiting, "").unwrap();
+        let p = ws.find_pane(&wt_a, Kind::Claude(2)).unwrap().unwrap();
+        assert_eq!((p.state_at, p.note.as_str()), (Some(100), "Bash: ls"));
+
+        let slot = || ws.slot().unwrap().unwrap().id;
+        // three presses faster than the TUI refreshes: both are visited
+        for expected in [&a2, &a1, &a2] {
+            assert!(ws.jump_next().unwrap());
+            assert_eq!(&slot(), expected);
+        }
+        app.refresh();
+        assert_eq!(app.selected_entry(), treex::app::Entry::Agent(1, Kind::Claude(2)), "selection follows");
+        assert!(ws.jump_next().unwrap());
+        app.refresh(); // a1 is in the slot now: seen
+        assert!(ws.jump_next().unwrap());
+        app.refresh();
+        assert!(!ws.jump_next().unwrap(), "the only one left is already in the slot");
+        assert_eq!(alert(), "", "in view: no alert");
+        assert_ne!(slot(), main);
+    });
+    let _ = t.run(&["kill-server"]);
+    result.unwrap();
+}

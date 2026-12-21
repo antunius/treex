@@ -11,6 +11,7 @@ pub struct Worktree {
     pub branch: Option<String>,
     pub is_main: bool,
     pub prunable: bool,
+    pub locked: bool,
 }
 
 impl Worktree {
@@ -71,6 +72,7 @@ pub fn parse_worktree_list(text: &str) -> Vec<Worktree> {
         let mut branch = None;
         let mut prunable = false;
         let mut bare = false;
+        let mut locked = false;
         for line in block.lines() {
             if let Some(p) = line.strip_prefix("worktree ") {
                 path = Some(PathBuf::from(p));
@@ -80,13 +82,15 @@ pub fn parse_worktree_list(text: &str) -> Vec<Worktree> {
                 branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
             } else if line.starts_with("prunable") {
                 prunable = true;
+            } else if line == "locked" || line.starts_with("locked ") {
+                locked = true;
             } else if line == "bare" {
                 bare = true;
             }
         }
         if let (Some(path), false) = (path, bare) {
             let is_main = out.is_empty();
-            out.push(Worktree { path, head, branch, is_main, prunable });
+            out.push(Worktree { path, head, branch, is_main, prunable, locked });
         }
     }
     out
@@ -206,19 +210,48 @@ fn summary(out: &str) -> String {
     out.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("ok").to_string()
 }
 
+/// Commits reachable only from this worktree's HEAD. Removing a detached worktree loses them;
+/// with a branch checked out it is always 0, since the branch keeps them.
+pub fn orphan_commits(path: &Path) -> usize {
+    git(path, &["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes"])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Turn the common remote failures into a cause plus a next step; others pass through.
+fn explain_remote(e: anyhow::Error) -> anyhow::Error {
+    let msg = e.to_string();
+    let has = |s: &str| msg.contains(s);
+    let friendly = if has("does not appear to be a git repository") {
+        tr!("this repository has no 'origin' remote")
+    } else if has("couldn't find remote ref") {
+        tr!("branch not on origin yet: push it first")
+    } else if has("Not possible to fast-forward") || has("Diverging branches") {
+        tr!("diverged from the remote: merge or rebase in the shell (s)")
+    } else if has("would be overwritten") {
+        tr!("local changes would be overwritten: commit them first")
+    } else if has("Could not read from remote") || has("Could not resolve host") || has("could not read Username") {
+        tr!("couldn't reach origin: check your network and credentials")
+    } else {
+        return e;
+    };
+    anyhow::anyhow!(friendly)
+}
+
 /// Fast-forward pull. Uses the upstream if set, otherwise `origin <branch>`.
 pub fn pull(path: &Path, branch: Option<&str>) -> Result<String> {
     let out = if has_upstream(path) {
-        git(path, &["pull", "--ff-only"])?
+        git(path, &["pull", "--ff-only"]).map_err(explain_remote)?
     } else {
         let Some(b) = branch else { bail!("{}", tr!("detached HEAD worktree: no branch to pull")) };
-        git(path, &["pull", "--ff-only", "origin", b])?
+        git(path, &["pull", "--ff-only", "origin", b]).map_err(explain_remote)?
     };
     Ok(summary(&out))
 }
 
 pub fn fetch(path: &Path) -> Result<String> {
-    git(path, &["fetch", "origin"])?;
+    git(path, &["fetch", "origin"]).map_err(explain_remote)?;
     Ok("fetch ok".into())
 }
 
@@ -293,19 +326,21 @@ mod tests {
     const LIST: &str = "worktree /r/main\nHEAD aaa\nbranch refs/heads/main\n\n\
 worktree /r-wt/feat\nHEAD bbb\nbranch refs/heads/feat/x\n\n\
 worktree /r-wt/det\nHEAD ccc\ndetached\n\n\
-worktree /gone\nHEAD ddd\nbranch refs/heads/old\nprunable gitdir file points to non-existent location\n";
+worktree /gone\nHEAD ddd\nbranch refs/heads/old\nprunable gitdir file points to non-existent location\n\n\
+worktree /lk\nHEAD eee\nbranch refs/heads/lk\nlocked on usb disk\n";
 
     #[test]
     fn parses_worktree_list() {
         let w = parse_worktree_list(LIST);
-        assert_eq!(w.len(), 4);
+        assert_eq!(w.len(), 5);
         assert!(w[0].is_main);
         assert_eq!(w[0].branch.as_deref(), Some("main"));
         assert_eq!(w[1].name(), "feat/x");
         assert!(!w[1].is_main);
         assert_eq!(w[2].branch, None);
         assert_eq!(w[2].name(), "det");
-        assert!(w[3].prunable);
+        assert!(w[3].prunable && !w[3].locked);
+        assert!(w[4].locked);
     }
 
     #[test]

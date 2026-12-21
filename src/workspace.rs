@@ -4,6 +4,7 @@
 
 use crate::tmux::{Kind, Pane, Tmux};
 use crate::tr;
+use crate::util::truncate_middle;
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -120,6 +121,7 @@ impl Workspace {
                 // the old hook state belongs to the process that was killed
                 let _ = self.tmux.unset_pane_option(&p.id, "@treex_state");
                 let _ = self.tmux.unset_pane_option(&p.id, "@treex_state_at");
+                let _ = self.tmux.unset_pane_option(&p.id, "@treex_note");
                 Ok(p.id)
             }
             None => self.ensure_pane(path, name, kind),
@@ -134,11 +136,48 @@ impl Workspace {
             Some(s) => self.tmux.swap_panes(&id, &s.id)?,
             None => self.tmux.join_right(&id, &self.tui_pane)?,
         }
-        let _ = self.tmux.resize_width(&self.tui_pane, self.sidebar_width);
+        self.fit_sidebar();
         let _ = self
             .tmux
-            .set_session_option(&self.session, "@treex_current", &format!("{name} · {}", kind.label()));
+            .set_session_option(&self.session, "@treex_current", &format!("{} · {}", truncate_middle(name, 24), kind.label()));
         Ok(())
+    }
+
+    /// Give the list its configured width (never more than half the window), when split.
+    pub fn fit_sidebar(&self) {
+        if !matches!(self.slot(), Ok(Some(_))) {
+            return;
+        }
+        let half = self.window_width().map_or(u16::MAX, |w| w / 2);
+        let _ = self.tmux.resize_width(&self.tui_pane, self.sidebar_width.min(half).max(1));
+    }
+
+    pub fn window_width(&self) -> Option<u16> {
+        self.tmux.window_width(&self.tui_pane).ok()
+    }
+
+    /// Publish the agents that need the user, in the order to visit them. Only the TUI knows
+    /// which finished ones were already seen; the global jump key runs in another process.
+    pub fn set_queue(&self, pane_ids: &[&str]) -> Result<()> {
+        self.tmux.set_session_option(&self.session, "@treex_queue", &pane_ids.join(" "))
+    }
+
+    /// Show the next agent of the queue: the first one, or the one after the agent in the slot,
+    /// so repeating the key visits them all. False when nobody else needs the user.
+    pub fn jump_next(&self) -> Result<bool> {
+        let queue = self.tmux.run(&["show-options", "-qv", "-t", &self.session, "@treex_queue"])?;
+        let panes = self.panes()?;
+        let queue: Vec<&Pane> =
+            queue.split_whitespace().filter_map(|id| panes.iter().find(|p| p.id == id)).collect();
+        let slot = self.slot()?.map(|s| s.id);
+        let here = queue.iter().position(|p| Some(&p.id) == slot.as_ref());
+        if queue.is_empty() || (here.is_some() && queue.len() == 1) {
+            return Ok(false);
+        }
+        let next = queue[here.map_or(0, |i| (i + 1) % queue.len())];
+        let (Some(path), Some(kind)) = (&next.wt_path, next.kind) else { return Ok(false) };
+        self.show(path, &next.wt_name, kind)?;
+        Ok(true)
     }
 
     pub fn focus_slot(&self) -> Result<()> {
