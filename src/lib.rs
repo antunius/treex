@@ -1,6 +1,7 @@
 pub mod app;
 pub mod config;
 pub mod git;
+pub mod i18n;
 pub mod launch;
 pub mod tmux;
 pub mod ui;

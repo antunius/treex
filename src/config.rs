@@ -1,27 +1,33 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use crate::tr;
 
 pub const DEFAULT_CONFIG: &str = r#"# treex config
-# IDE usada pela tecla `o`: intellij | vscode | cursor | comando custom com {path}
+
+# UI language: "en" | "pt-BR" (the TREEX_LANG env var overrides it)
+lang = "en"
+
+# IDE opened by the `o` key: intellij | vscode | cursor | custom command with {path}
 ide = "intellij"
 
-# Comando rodado no pane "claude" de cada worktree
+# Command run in each worktree's "claude" pane
 claude_cmd = "claude"
 
-# Onde criar novas worktrees. Vazio = <pai-do-repo>/<repo>-wt/<branch>
+# Where new worktrees are created. Empty = <repo-parent>/<repo>-wt/<branch>
 worktrees_dir = ""
 
-# Arquivos copiados do repo principal para cada nova worktree (se existirem)
+# Files copied from the main repo into each new worktree (when they exist)
 copy_files = [".env"]
 
-# Largura (colunas) da lista de worktrees à esquerda
+# Width (columns) of the worktree list on the left
 sidebar_width = 30
 "#;
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
+    pub lang: String,
     pub ide: String,
     pub claude_cmd: String,
     pub worktrees_dir: String,
@@ -32,6 +38,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            lang: "en".into(),
             ide: "intellij".into(),
             claude_cmd: "claude".into(),
             worktrees_dir: String::new(),
@@ -59,7 +66,7 @@ pub fn config_path() -> PathBuf {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text).context("config.toml inválido")
+        toml::from_str(text).with_context(|| tr!("invalid config.toml"))
     }
 
     /// Load `~/.config/treex/config.toml`, writing the default file on first run.
@@ -73,7 +80,7 @@ impl Config {
             std::fs::write(&path, DEFAULT_CONFIG)?;
         }
         let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("lendo {}", path.display()))?;
+            .with_context(|| tr!("reading {}", path.display()))?;
         Self::parse(&text)
     }
 
@@ -113,6 +120,7 @@ mod tests {
     fn partial_config_uses_defaults() {
         let c = Config::parse("ide = \"cursor\"").unwrap();
         assert_eq!(c.ide, "cursor");
+        assert_eq!(c.lang, "en");
         assert_eq!(c.claude_cmd, "claude");
         assert_eq!(c.sidebar_width, 30);
     }

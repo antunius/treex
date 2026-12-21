@@ -9,7 +9,7 @@ use treex::config::{Config, config_path};
 use treex::tmux::{self, Kind, Tmux};
 use treex::util::shell_quote;
 use treex::workspace::Workspace;
-use treex::{git, ui};
+use treex::{git, i18n, tr, ui};
 
 const BANNER: &str = r#"
                __
@@ -20,17 +20,17 @@ const BANNER: &str = r#"
 /__.-'|_|--|_|
 "#;
 
-/// Gerenciador de git worktrees: lista à esquerda, terminal (claude/shell) à direita.
+/// Git worktree manager: worktree list on the left, a real terminal (claude/shell) on the right.
 #[derive(Parser)]
 #[command(name = "treex", version, about, before_help = BANNER)]
 struct Cli {
-    /// Repositório (padrão: diretório atual)
+    /// Repository (default: current directory)
     #[arg(long)]
     repo: Option<PathBuf>,
-    /// (interno) roda a TUI dentro do pane do tmux
+    /// (internal) run the TUI inside the tmux pane
     #[arg(long, hide = true)]
     inner: bool,
-    /// (interno) alterna claude/shell no slot — usado pelo atalho C-t
+    /// (internal) toggle claude/shell in the slot, used by the C-t binding
     #[arg(long, hide = true)]
     toggle_shell: bool,
     #[arg(long, hide = true)]
@@ -46,16 +46,19 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    // Pick the language before surfacing config errors, so those are translated too.
+    let cfg = Config::load();
+    i18n::set(i18n::resolve(cfg.as_ref().map(|c| c.lang.as_str()).unwrap_or("")));
+    let cfg = cfg?;
     if !tmux::installed() {
-        bail!("o treex precisa do tmux. Instale com: brew install tmux");
+        bail!("{}", tr!("treex needs tmux. Install it with: brew install tmux"));
     }
-    let cfg = Config::load()?;
 
     if cli.toggle_shell {
         let pane = cli
             .pane
             .or_else(|| std::env::var("TMUX_PANE").ok())
-            .context("sem --pane")?;
+            .with_context(|| tr!("missing --pane"))?;
         let ws = Workspace::from_pane(Tmux::default(), &pane, cfg.sidebar_width, cfg.claude_cmd.clone())?;
         return ws.toggle_shell();
     }
@@ -78,7 +81,9 @@ fn write_tmux_conf(exe: &Path) -> Result<PathBuf> {
     let dir = config_path().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("tmux.conf");
-    let text = tmux::TMUX_CONF_TEMPLATE.replace("{TREEX}", &shell_quote(&exe.to_string_lossy()));
+    let text = tmux::TMUX_CONF_TEMPLATE
+        .replace("{TREEX}", &shell_quote(&exe.to_string_lossy()))
+        .replace("{HINTS}", &tr!("Tab focus · C-q list · C-t claude⇄shell"));
     std::fs::write(&path, text)?;
     Ok(path)
 }
@@ -122,11 +127,11 @@ fn bootstrap(root: &Path) -> Result<()> {
         .args(["-f", &conf_s, "new-session", "-A", "-s", &session, "-c", &root_s, &inner_cmd])
         .env_remove("TMUX")
         .exec();
-    Err(err).context("falha ao iniciar o tmux")
+    Err(err).with_context(|| tr!("failed to start tmux"))
 }
 
 fn run_tui(cfg: Config, root: PathBuf) -> Result<()> {
-    let tui_pane = std::env::var("TMUX_PANE").context("--inner precisa rodar dentro do tmux; rode só `treex`")?;
+    let tui_pane = std::env::var("TMUX_PANE").with_context(|| tr!("--inner must run inside tmux; just run `treex`"))?;
     let t = Tmux::default();
     let session = t.session_of(&tui_pane)?;
     t.set_pane_option(&tui_pane, "@treex_kind", Kind::Tui.as_str())?;

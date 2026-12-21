@@ -1,5 +1,6 @@
 use crate::app::{App, ITEM_HEIGHT, Mode, Row, menu_items};
 use crate::tmux::Kind;
+use crate::tr;
 use crate::util::truncate;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -49,19 +50,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_help(f, bottom);
             draw_menu(f, app, &wt, sel);
         }
-        Mode::NewBranch(input) => draw_input(f, bottom, "nova worktree: branch", input, "enter ok · esc cancela"),
+        Mode::NewBranch(input) => draw_input(f, bottom, &tr!("new worktree: branch"), input, &tr!("enter ok · esc cancels")),
         Mode::NewBase { branch, input } => {
-            draw_input(f, bottom, &format!("{branch} a partir de"), input, "enter cria · esc cancela")
+            draw_input(f, bottom, &tr!("{} from", branch), input, &tr!("enter creates · esc cancels"))
         }
-        Mode::ConfirmDelete(wt) => draw_confirm(f, bottom, &format!("deletar {}?", wt.name()), "y sim · qualquer tecla não"),
+        Mode::ConfirmDelete(wt) => draw_confirm(f, bottom, &tr!("delete {}?", wt.name()), &tr!("y yes · any other key no")),
         Mode::ConfirmForce(wt) => draw_confirm(
             f,
             bottom,
-            &format!("{} tem mudanças não commitadas!", wt.name()),
-            "D força · qualquer tecla cancela",
+            &tr!("{} has uncommitted changes!", wt.name()),
+            &tr!("D forces · any other key cancels"),
         ),
-        Mode::ConfirmBranch(b) => draw_confirm(f, bottom, &format!("apagar branch {b} também?"), "y sim · D força · outra não"),
-        Mode::ConfirmQuitAll => draw_confirm(f, bottom, "encerrar TODAS as sessões (claudes)?", "y sim · qualquer tecla não"),
+        Mode::ConfirmBranch(b) => draw_confirm(f, bottom, &tr!("delete branch {} too?", b), &tr!("y yes · D forces · other no")),
+        Mode::ConfirmQuitAll => draw_confirm(f, bottom, &tr!("quit ALL sessions (claudes)?"), &tr!("y yes · any other key no")),
     }
 }
 
@@ -112,7 +113,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     app.list_area = area;
     let width = area.width as usize;
     let new_item = ListItem::new(vec![
-        Line::from(Span::styled("+ nova worktree", Style::new().fg(Color::Green).bold())),
+        Line::from(Span::styled(tr!("+ new worktree"), Style::new().fg(Color::Green).bold())),
         Line::from(Span::styled("  n · enter", Style::new().dim())),
     ]);
     let items: Vec<ListItem> = std::iter::once(new_item)
@@ -125,12 +126,20 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_help(f: &mut Frame, area: Rect) {
-    let k = |s: &'static str| Span::styled(s, Style::new().fg(Color::Cyan).bold());
-    let d = |s: &'static str| Span::styled(s, Style::new().dim());
+    // (key, label) pairs per line; labels are translated.
+    let line = |pairs: &[(&'static str, String)]| {
+        let mut spans = Vec::new();
+        for (i, (key, label)) in pairs.iter().enumerate() {
+            spans.push(Span::styled(*key, Style::new().fg(Color::Cyan).bold()));
+            let sep = if i + 1 < pairs.len() { "  " } else { "" };
+            spans.push(Span::styled(format!(" {label}{sep}"), Style::new().dim()));
+        }
+        Line::from(spans)
+    };
     let lines = vec![
-        Line::from(vec![k("enter"), d(" menu  "), k("tab"), d(" entra  "), k("n"), d(" nova")]),
-        Line::from(vec![k("t"), d(" shell  "), k("o"), d(" IDE  "), k("d"), d(" deleta")]),
-        Line::from(vec![k("q"), d(" sai  "), k("Q"), d(" encerra tudo")]),
+        line(&[("enter", tr!("menu")), ("tab", tr!("focus")), ("n", tr!("new"))]),
+        line(&[("t", tr!("shell")), ("o", "IDE".into()), ("d", tr!("delete"))]),
+        line(&[("q", tr!("detach")), ("Q", tr!("quit all"))]),
     ];
     f.render_widget(Paragraph::new(lines), area);
 }

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use crate::tr;
 
 pub const SOCKET: &str = "treex";
 pub const TMUX_CONF_TEMPLATE: &str = include_str!("../assets/tmux.conf");
@@ -104,7 +105,7 @@ impl Tmux {
             .command()
             .args(args)
             .output()
-            .context("falha ao executar tmux")?;
+            .with_context(|| tr!("failed to run tmux"))?;
         if !out.status.success() {
             bail!(
                 "tmux {}: {}",
@@ -133,7 +134,7 @@ impl Tmux {
         parse_panes(&self.run(&["display-message", "-p", "-t", pane, PANE_FMT])?)
             .into_iter()
             .next()
-            .context("pane não encontrado")
+            .with_context(|| tr!("pane not found"))
     }
 
     pub fn session_of(&self, pane: &str) -> Result<String> {

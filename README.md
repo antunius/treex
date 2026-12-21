@@ -11,14 +11,16 @@
 
 > **Short arms, parallel worktrees.** Let AI agents do the heavy lifting inside tmux.
 
-O T-Rex tem braço curto e não consegue digitar muito, então põe vários agentes para trabalhar por ele. O nome junta **tree** (git worktrees) com **x** (execução em paralelo, com o tmux multiplexando).
+🇧🇷 [Leia em português](README.pt-BR.md)
 
-O `treex` mostra as worktrees do repositório numa lista à esquerda e um terminal de verdade à direita. Cada worktree tem o seu próprio `claude`, e todos continuam rodando em segundo plano enquanto você alterna entre eles.
+A T-Rex's arms are too short to type much, so it puts several agents to work instead. The name comes from **tree** (git worktrees) plus **x** (parallel execution, with tmux multiplexing it all).
+
+`treex` lists the worktrees of a repository on the left and shows a real terminal on the right. Every worktree gets its own `claude`, and all of them keep running in the background while you switch between them.
 
 ```
 ┌ worktrees ─────────────┬ feat-x · claude ──────────────────────────────┐
 │ repo  3 wt             │                                               │
-│ + nova worktree        │   claude rodando em ../repo-wt/feat-x         │
+│ + new worktree         │   claude running in ../repo-wt/feat-x         │
 │   n · enter            │                                               │
 │ ● main                 │                                               │
 │   clean main           │                                               │
@@ -26,98 +28,110 @@ O `treex` mostra as worktrees do repositório numa lista à esquerda e um termin
 │   3M ↑2 $              │                                               │
 │ ○ fix-bug              │                                               │
 │   clean                │                                               │
-│ enter menu  tab entra  │                                               │
+│ enter menu  tab focus  │                                               │
 └────────────────────────┴───────────────────────────────────────────────┘
- 🦖 treex treex-repo     feat-x · claude · Tab entra · C-q lista · C-t claude⇄shell
+ 🦖 treex treex-repo     feat-x · claude · Tab focus · C-q list · C-t claude⇄shell
 ```
 
-## Instalação
+## Install
 
-Requer macOS ou Linux, [tmux](https://github.com/tmux/tmux) 3.2+, Rust 1.85+ e o [Claude Code](https://claude.com/claude-code) (`claude`) no PATH.
+Requirements: macOS or Linux, [tmux](https://github.com/tmux/tmux) 3.2+, Rust 1.85+, and [Claude Code](https://claude.com/claude-code) (`claude`) on your PATH.
 
 ```sh
 brew install tmux
 cargo install --git https://github.com/antunius/treex
-# ou, a partir de um clone:
+# or, from a clone:
 cargo install --path .
 ```
 
-Se quiser um comando ainda mais curto, crie um alias: `alias tx=treex`.
+For an even shorter command, add an alias: `alias tx=treex`.
 
-## Uso
+## Usage
 
-Dentro de qualquer repositório git, rode `treex` (ou `treex --repo <path>`).
+Run `treex` inside any git repository (or `treex --repo <path>`).
 
-### Na lista (esquerda)
+### In the list (left)
 
-No topo da lista fica o item **`+ nova worktree`**: Enter ou clique nele cria uma worktree nova (nome da branch e depois a base, que vem com `main`).
+The **`+ new worktree`** item sits at the top of the list. Press Enter on it or click it to create a worktree: you type the branch name, then the base, which defaults to `main`.
 
-**Enter ou clique** numa worktree abre o **menu de ações**:
+Press **Enter or click** a worktree to open its **action menu**:
 
-| tecla | ação |
+| key | action |
 |---|---|
-| `c` | entrar no claude |
-| `s` | abrir o shell |
-| `o` | abrir na IDE (padrão: IntelliJ) |
-| `p` | pull (`--ff-only`; usa o upstream ou `origin <branch>`), roda em background |
-| `f` | fetch do origin, também em background |
-| `R` | reiniciar o claude do zero, sem mexer no shell |
-| `y` | copiar o caminho da worktree |
-| `F` | abrir no Finder |
-| `d` | deletar a worktree (não aparece na principal) |
+| `c` | enter claude |
+| `s` | open the shell |
+| `o` | open in the IDE (default: IntelliJ) |
+| `p` | pull (`--ff-only`, from the upstream or `origin <branch>`), runs in the background |
+| `f` | fetch from origin, also in the background |
+| `R` | restart claude from scratch; the shell is left alone |
+| `y` | copy the worktree path |
+| `F` | open in Finder |
+| `d` | delete the worktree (not offered for the main one) |
 
-No menu: ↑/↓ e Enter, a letra do item, ou clique. Esc ou clique fora fecha. As letras do menu também funcionam direto da lista.
+Inside the menu, use ↑/↓ and Enter, press the item's letter, or click. Esc or a click outside closes it. The menu letters also work straight from the list.
 
-Outras teclas da lista:
+Other keys in the list:
 
-| tecla | ação |
+| key | action |
 |---|---|
-| `↑/↓` `j/k`, roda do mouse | seleciona; o painel da direita troca para a worktree |
-| `Tab` `→` | entra direto no terminal da worktree |
-| `t` | alterna claude ⇄ shell no painel direito |
-| `n` | nova worktree |
-| `r` | atualiza o status git |
-| `q` | sai (detach); tudo continua rodando, e `treex` volta ao mesmo ponto |
-| `Q` | encerra a sessão inteira, matando todos os claudes |
+| `↑/↓` `j/k`, mouse wheel | select; the right pane switches to that worktree |
+| `Tab` `→` | jump straight into the worktree's terminal |
+| `t` | toggle claude ⇄ shell in the right pane |
+| `n` | new worktree |
+| `r` | refresh git status |
+| `q` | detach: everything keeps running, and `treex` brings you back to the same spot |
+| `Q` | end the whole session, killing every claude |
 
-### No terminal (direita)
+### In the terminal (right)
 
-| tecla | ação |
+| key | action |
 |---|---|
-| `Ctrl-q` | volta para a lista |
-| `Ctrl-t` | alterna entre claude e shell |
+| `Ctrl-q` | back to the list |
+| `Ctrl-t` | toggle between claude and shell |
 
-O mouse funciona: clicar num lado muda o foco.
+The mouse works too: clicking a side moves the focus there.
 
-Legenda da lista:
-- `●` / `○`: claude rodando / parado.
-- `◀`: worktree que está no painel direito.
-- `3M`: arquivos modificados.
-- `↑2 ↓1`: commits à frente / atrás do upstream.
-- `$`: a worktree tem um shell aberto.
+List legend:
+- `●` / `○`: claude running / stopped.
+- `◀`: the worktree currently in the right pane.
+- `3M`: modified files.
+- `↑2 ↓1`: commits ahead of / behind the upstream.
+- `$`: the worktree has a shell open.
 
-## Config — `~/.config/treex/config.toml`
+## Config: `~/.config/treex/config.toml`
 
 ```toml
+lang = "en"              # en | pt-BR
 ide = "intellij"         # intellij | vscode | cursor | "zed {path}"
-claude_cmd = "claude"    # ex.: "claude --continue"
-worktrees_dir = ""       # vazio = <pai-do-repo>/<repo>-wt/<branch>
-copy_files = [".env"]    # copiados do repo principal para cada nova worktree
+claude_cmd = "claude"    # e.g. "claude --continue"
+worktrees_dir = ""       # empty = <repo-parent>/<repo>-wt/<branch>
+copy_files = [".env"]    # copied from the main repo into each new worktree
 sidebar_width = 30
 ```
 
-## Como funciona
+### Language
 
-- **Servidor tmux próprio:** o `treex` usa um socket só dele (`tmux -L treex`), então não interfere no seu tmux. Cada repositório tem uma sessão `treex-<repo>`.
-- **Painéis por worktree:** cada worktree tem panes `claude` e `shell`, que ficam em janelas escondidas. Ao selecionar uma worktree, o pane dela é trocado de lugar (`swap-pane`) com o que está no painel direito. Nenhum processo é reiniciado, só muda de lugar.
-- **Rótulos nos panes:** cada pane é marcado com as opções `@treex_kind`, `@treex_path` e `@treex_wt`. Por isso a TUI redescobre o estado ao ser reaberta.
-- **Quando o claude encerra:** o pane fica com um shell no diretório da worktree. Rode `claude` de novo ali.
+The UI is in English by default. To switch it to Brazilian Portuguese, either:
 
-Para debug, `tmux -L treex attach` acessa a sessão diretamente. As variáveis de ambiente `TREEX_SOCKET` e `TREEX_CONFIG` permitem isolar testes.
+- set `lang = "pt-BR"` in the config, or
+- run it with `TREEX_LANG=pt-BR treex`. The env var wins over the config.
 
-## Desenvolvimento
+The tmux status bar picks the language up when the session starts.
+
+## How it works
+
+- **Its own tmux server:** `treex` uses a dedicated socket (`tmux -L treex`), so it never touches your own tmux. Each repository gets a `treex-<repo>` session.
+- **Panes per worktree:** each worktree has `claude` and `shell` panes that live in hidden windows. Selecting a worktree swaps its pane into the right slot (`swap-pane`). No process restarts; it only moves.
+- **Pane tags:** every pane is tagged with the `@treex_kind`, `@treex_path` and `@treex_wt` options, which is how the TUI rediscovers its state when reopened.
+- **When claude exits:** the pane drops to a shell in the worktree directory. Run `claude` there again.
+
+For debugging, `tmux -L treex attach` opens the session directly. The `TREEX_SOCKET` and `TREEX_CONFIG` env vars let tests run in isolation.
+
+## Development
 
 ```sh
-cargo test     # unit + integração (git em repositório temporário e tmux num socket isolado)
+cargo test     # unit + integration (git in a temp repo, tmux on an isolated socket)
 cargo clippy --all-targets -- -D warnings
 ```
+
+Translations live in `src/i18n.rs`. The English text is the key, and a test fails if any `tr!("…")` string is missing its pt-BR entry.

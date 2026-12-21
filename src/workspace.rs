@@ -3,6 +3,7 @@
 //! are swapped into the slot, so their processes keep running while not shown.
 
 use crate::tmux::{Kind, Pane, Tmux};
+use crate::tr;
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -24,7 +25,7 @@ impl Workspace {
             .into_iter()
             .find(|p| p.kind == Some(Kind::Tui))
             .map(|p| p.id)
-            .context("pane da lista (tui) não encontrado na sessão")?;
+            .with_context(|| tr!("list (tui) pane not found in the session"))?;
         Ok(Self { tmux, session, tui_pane, sidebar_width, claude_cmd })
     }
 

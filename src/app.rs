@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::tr;
 use crate::git::{self, Status, Worktree};
 use crate::launch;
 use crate::tmux::Kind;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 const SHOW_DEBOUNCE: Duration = Duration::from_millis(150);
 const REFRESH_EVERY: Duration = Duration::from_secs(3);
-/// Every list item (the "+ nova" one included) is two lines tall.
+/// Every list item (the "+ new" one included) is two lines tall.
 pub const ITEM_HEIGHT: u16 = 2;
 
 #[derive(Debug, Clone)]
@@ -51,17 +52,17 @@ impl MenuItem {
             MenuItem::Delete => 'd',
         }
     }
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            MenuItem::Claude => "Entrar no claude",
-            MenuItem::Shell => "Abrir shell",
-            MenuItem::Ide => "Abrir na IDE",
-            MenuItem::Pull => "Pull (origin)",
-            MenuItem::Fetch => "Fetch",
-            MenuItem::RestartClaude => "Reiniciar claude",
-            MenuItem::CopyPath => "Copiar caminho",
-            MenuItem::Finder => "Abrir no Finder",
-            MenuItem::Delete => "Deletar worktree",
+            MenuItem::Claude => tr!("Enter claude"),
+            MenuItem::Shell => tr!("Open shell"),
+            MenuItem::Ide => tr!("Open in IDE"),
+            MenuItem::Pull => tr!("Pull (origin)"),
+            MenuItem::Fetch => tr!("Fetch"),
+            MenuItem::RestartClaude => tr!("Restart claude"),
+            MenuItem::CopyPath => tr!("Copy path"),
+            MenuItem::Finder => tr!("Open in Finder"),
+            MenuItem::Delete => tr!("Delete worktree"),
         }
     }
 }
@@ -108,7 +109,7 @@ pub struct App {
     pub repo_name: String,
     pub ws: Workspace,
     pub rows: Vec<Row>,
-    /// Index 0 is the "+ nova worktree" item; worktree i is at index i + 1.
+    /// Index 0 is the "+ new worktree" item; worktree i is at index i + 1.
     pub list: ListState,
     pub mode: Mode,
     pub message: Option<(String, bool)>,
@@ -169,7 +170,7 @@ impl App {
         self.list.selected().unwrap_or(0)
     }
 
-    /// True when the "+ nova worktree" item is selected.
+    /// True when the "+ new worktree" item is selected.
     pub fn on_new_item(&self) -> bool {
         self.sel_index() == 0
     }
@@ -255,7 +256,7 @@ impl App {
             }
         }
         if row.wt.prunable {
-            self.error("worktree prunable: a pasta não existe mais (d para remover)");
+            self.error(tr!("prunable worktree: the folder no longer exists (d to remove)"));
             return false;
         }
         let kind = kind
@@ -312,9 +313,9 @@ impl App {
 
     fn start_new(&mut self) {
         if !git::has_commits(&self.root) {
-            return self.error(
-                "o repositório ainda não tem commits. Faça o primeiro commit antes de criar worktrees.",
-            );
+            return self.error(tr!(
+                "this repository has no commits yet. Make the first commit before creating worktrees."
+            ));
         }
         self.mode = Mode::NewBranch(String::new());
     }
@@ -351,7 +352,7 @@ impl App {
             MenuItem::Claude => self.enter(Some(Kind::Claude)),
             MenuItem::Shell => self.enter(Some(Kind::Shell)),
             MenuItem::Ide => match launch::open_ide(&self.cfg.ide, &wt.path) {
-                Ok(()) => self.info(format!("abrindo {name} na IDE…")),
+                Ok(()) => self.info(tr!("opening {} in the IDE…", name)),
                 Err(e) => self.error(e),
             },
             MenuItem::Pull => {
@@ -365,12 +366,12 @@ impl App {
             MenuItem::RestartClaude => match self.ws.restart(&wt.path, &name, Kind::Claude) {
                 Ok(_) => {
                     self.enter(Some(Kind::Claude));
-                    self.info(format!("claude reiniciado em {name}"));
+                    self.info(tr!("claude restarted in {}", name));
                 }
                 Err(e) => self.error(e),
             },
             MenuItem::CopyPath => match launch::copy_to_clipboard(&wt.path.to_string_lossy()) {
-                Ok(()) => self.info("caminho copiado"),
+                Ok(()) => self.info(tr!("path copied")),
                 Err(e) => self.error(e),
             },
             MenuItem::Finder => {
@@ -378,7 +379,7 @@ impl App {
                     self.error(e);
                 }
             }
-            MenuItem::Delete if wt.is_main => self.error("a worktree principal não pode ser deletada"),
+            MenuItem::Delete if wt.is_main => self.error(tr!("the main worktree can't be deleted")),
             MenuItem::Delete => return Mode::ConfirmDelete(wt),
         }
         Mode::Normal
@@ -450,7 +451,7 @@ impl App {
                 KeyCode::Enter => {
                     let b = input.trim().to_string();
                     if !git::valid_branch_name(&self.root, &b) {
-                        self.error(format!("nome de branch inválido: '{b}'"));
+                        self.error(tr!("invalid branch name: '{}'", b));
                         Mode::NewBranch(input)
                     } else {
                         let base = git::default_branch(&self.root);
@@ -502,9 +503,9 @@ impl App {
                 KeyCode::Char('y') | KeyCode::Char('s') | KeyCode::Char('D') => {
                     let force = key.code == KeyCode::Char('D');
                     match git::delete_branch(&self.root, &branch, force) {
-                        Ok(()) => self.info(format!("branch {branch} apagada")),
+                        Ok(()) => self.info(tr!("branch {} deleted", branch)),
                         Err(_) if !force => {
-                            self.error(format!("{branch} não está mergeada. D força"));
+                            self.error(tr!("{} is not merged. D forces", branch));
                             return self.mode = Mode::ConfirmBranch(branch);
                         }
                         Err(e) => self.error(e),
@@ -552,7 +553,7 @@ impl App {
             KeyCode::Char('Q') => self.mode = Mode::ConfirmQuitAll,
             KeyCode::Char('r') => {
                 self.refresh();
-                self.info("atualizado");
+                self.info(tr!("refreshed"));
             }
             // The menu's letter shortcuts also work straight from the list.
             KeyCode::Char(c) => {
@@ -569,7 +570,7 @@ impl App {
     fn create(&mut self, branch: &str, base: &str) {
         let dir = self.cfg.worktree_path(&self.root, branch);
         if dir.exists() {
-            return self.error(format!("já existe: {}", dir.display()));
+            return self.error(tr!("already exists: {}", dir.display()));
         }
         let base = if base.is_empty() { "HEAD" } else { base };
         if let Err(e) = git::add_worktree(&self.root, &dir, branch, base) {
@@ -583,7 +584,7 @@ impl App {
         self.select_path(&dir);
         self.enter(Some(Kind::Claude));
         let extra = if copied.is_empty() { String::new() } else { format!(" (+{})", copied.join(", ")) };
-        self.info(format!("criada {branch}{extra}"));
+        self.info(tr!("created {}{}", branch, extra));
     }
 
     fn delete(&mut self, wt: &Worktree, force: bool) -> Mode {
@@ -611,7 +612,7 @@ impl App {
                 Mode::Normal
             }
             Ok(()) => {
-                self.info(format!("{} removida", wt.name()));
+                self.info(tr!("{} removed", wt.name()));
                 match &wt.branch {
                     Some(b) => Mode::ConfirmBranch(b.clone()),
                     None => Mode::Normal,
@@ -645,7 +646,7 @@ mod tests {
         assert_eq!(keys.len(), items.len());
         // and none clash with list-only keys
         for k in ['j', 'k', 'g', 'G', 'l', 't', 'n', 'q', 'Q', 'r', 'h'] {
-            assert!(!keys.contains(&k), "tecla {k} duplicada");
+            assert!(!keys.contains(&k), "key {k} clashes");
         }
     }
 

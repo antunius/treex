@@ -7,7 +7,7 @@ use treex::workspace::Workspace;
 
 fn sh(dir: &Path, cmd: &str) {
     let ok = Command::new("sh").arg("-c").arg(cmd).current_dir(dir).status().unwrap().success();
-    assert!(ok, "falhou: {cmd}");
+    assert!(ok, "failed: {cmd}");
 }
 
 /// Temp dir containing `repo/` with one commit. Returns (tempdir guard, canonical repo path).
@@ -75,7 +75,7 @@ fn existing_branch_is_checked_out_not_created() {
 #[test]
 fn slot_swaps_panes_and_keeps_them_alive() {
     if !treex::tmux::installed() {
-        eprintln!("tmux ausente, pulando");
+        eprintln!("tmux missing, skipping");
         return;
     }
     let (_tmp, repo) = temp_repo();
@@ -174,7 +174,7 @@ fn pull_fast_forwards_worktree_with_and_without_upstream() {
     let before = |p: &Path| String::from_utf8(Command::new("git").arg("-C").arg(p).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap();
     let main_before = before(&clone);
     let out = git::pull(&clone, Some("main")).unwrap();
-    assert_ne!(before(&clone), main_before, "pull não avançou a main ({out})");
+    assert_ne!(before(&clone), main_before, "pull did not advance main ({out})");
 
     assert!(!git::has_upstream(&wt_feat));
     let feat_before = before(&wt_feat);

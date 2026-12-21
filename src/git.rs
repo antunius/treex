@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use crate::tr;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Worktree {
@@ -41,7 +42,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         // Never hang waiting for credentials (pull/fetch run without a terminal).
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .context("falha ao executar git")?;
+        .with_context(|| tr!("failed to run git"))?;
     if !out.status.success() {
         // Only git's own message (without the long paths of the command line).
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -108,12 +109,12 @@ pub fn parse_status(text: &str) -> Status {
 /// Main worktree root for any path inside a repo (or inside one of its worktrees).
 pub fn repo_root(path: &Path) -> Result<PathBuf> {
     git(path, &["rev-parse", "--git-dir"])
-        .with_context(|| format!("{} não é um repositório git", path.display()))?;
+        .with_context(|| tr!("{} is not a git repository", path.display()))?;
     let list = list_worktrees(path)?;
     list.into_iter()
         .next()
         .map(|w| w.path)
-        .context("nenhuma worktree encontrada")
+        .with_context(|| tr!("no worktree found"))
 }
 
 pub fn list_worktrees(root: &Path) -> Result<Vec<Worktree>> {
@@ -159,7 +160,7 @@ pub fn pull(path: &Path, branch: Option<&str>) -> Result<String> {
     let out = if has_upstream(path) {
         git(path, &["pull", "--ff-only"])?
     } else {
-        let Some(b) = branch else { bail!("worktree em detached HEAD: sem branch para dar pull") };
+        let Some(b) = branch else { bail!("{}", tr!("detached HEAD worktree: no branch to pull")) };
         git(path, &["pull", "--ff-only", "origin", b])?
     };
     Ok(summary(&out))
