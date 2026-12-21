@@ -58,12 +58,14 @@ No topo da lista fica o item **`+ nova worktree`**: Enter ou clique nele cria um
 
 | tecla | ação |
 |---|---|
-| `c` | entrar no claude |
+| `c` | entrar no claude (numa linha de agente: nesse agente) |
 | `s` | abrir o shell |
+| `a` | iniciar outro agente claude nesta worktree, rodando em paralelo |
+| `x` | fechar o agente (pergunta antes se ele ainda estiver rodando) |
 | `o` | abrir na IDE (padrão: IntelliJ) |
 | `p` | pull (`--ff-only`; usa o upstream ou `origin <branch>`), roda em background |
 | `f` | fetch do origin, também em background |
-| `R` | reiniciar o claude do zero, sem mexer no shell |
+| `R` | reiniciar o agente do zero, sem mexer no shell nem nos outros agentes |
 | `y` | copiar o caminho da worktree |
 | `F` | abrir no Finder |
 | `d` | deletar a worktree (não aparece na principal) |
@@ -92,11 +94,28 @@ Outras teclas da lista:
 O mouse funciona: clicar num lado muda o foco.
 
 Legenda da lista:
-- `●` / `○`: claude rodando / parado.
+- `●` / `○`: claude rodando / parado (numa worktree: pelo menos um dos agentes está rodando).
+- `2/3 agentes`: a worktree tem vários agentes, 2 deles ainda rodando.
 - `◀`: worktree que está no painel direito.
 - `3M`: arquivos modificados.
 - `↑2 ↓1`: commits à frente / atrás do upstream.
 - `$`: a worktree tem um shell aberto.
+
+### Agentes em paralelo
+
+Uma worktree pode rodar mais de um `claude` ao mesmo tempo. Aperte `a` nela, ou escolha **Novo agente** no menu, e o treex inicia outro agente na mesma pasta e o mostra à direita. Os agentes são numerados: o primeiro é `claude`, os seguintes `claude 2`, `claude 3` e assim por diante. Um número não é reaproveitado enquanto houver um maior vivo.
+
+Quando a worktree tem dois ou mais agentes, cada um ganha uma linha própria abaixo dela:
+
+```
+● main ◀
+  clean main 3/3 agentes
+  ├ ● 1 ✳ Refactor login
+  ├ ● 2 ✳ Write the tests
+  └ ○ 3 encerrado ◀
+```
+
+A linha mostra se o agente está rodando e o título que o claude deu ao terminal, que costuma ser a tarefa em andamento. Selecione uma linha para colocar aquele agente à direita. `c`, `R` e `x` agem sobre o agente selecionado ou, a partir da linha da worktree, sobre o último agente que você viu. Todos os agentes compartilham os arquivos da worktree, então dê a eles tarefas que não mexam no mesmo código.
 
 ## Config — `~/.config/treex/config.toml`
 
@@ -121,9 +140,9 @@ A barra de status do tmux pega o idioma quando a sessão é criada.
 ## Como funciona
 
 - **Servidor tmux próprio:** o `treex` usa um socket só dele (`tmux -L treex`), então não interfere no seu tmux. Cada repositório tem uma sessão `treex-<repo>`.
-- **Painéis por worktree:** cada worktree tem panes `claude` e `shell`, que ficam em janelas escondidas. Ao selecionar uma worktree, o pane dela é trocado de lugar (`swap-pane`) com o que está no painel direito. Nenhum processo é reiniciado, só muda de lugar.
-- **Rótulos nos panes:** cada pane é marcado com as opções `@treex_kind`, `@treex_path` e `@treex_wt`. Por isso a TUI redescobre o estado ao ser reaberta.
-- **Quando o claude encerra:** o pane fica com um shell no diretório da worktree. Rode `claude` de novo ali.
+- **Painéis por worktree:** cada worktree tem panes `claude` (um por agente) e um `shell`, todos em janelas escondidas. Ao selecionar uma worktree, o pane dela é trocado de lugar (`swap-pane`) com o que está no painel direito. Nenhum processo é reiniciado, só muda de lugar.
+- **Rótulos nos panes:** cada pane é marcado com as opções `@treex_kind`, `@treex_path` e `@treex_wt`, mais `@treex_agent` nos agentes a partir do 2. Por isso a TUI redescobre o estado ao ser reaberta.
+- **Quando o claude encerra:** o pane se marca com `@treex_exited` e fica com um shell no diretório da worktree. Rode `claude` de novo ali (ele volta a aparecer como rodando) ou aperte `R`.
 
 Para debug, `tmux -L treex attach` acessa a sessão diretamente. As variáveis de ambiente `TREEX_SOCKET` e `TREEX_CONFIG` permitem isolar testes.
 

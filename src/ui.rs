@@ -1,4 +1,4 @@
-use crate::app::{App, ITEM_HEIGHT, Mode, Row, menu_items};
+use crate::app::{Agent, App, Entry, Mode, Row, menu_items};
 use crate::tmux::Kind;
 use crate::tr;
 use crate::util::truncate;
@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let bottom_h = match app.mode {
-        Mode::Normal | Mode::Menu { .. } => 3,
+        Mode::Normal | Mode::Menu { .. } => 4,
         _ => 5,
     };
     // Enough wrapped lines for the whole message (the sidebar is narrow), capped.
@@ -45,10 +45,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.menu_area = None;
     match &app.mode {
         Mode::Normal => draw_help(f, bottom),
-        Mode::Menu { wt, sel } => {
-            let (wt, sel) = (wt.clone(), *sel);
+        Mode::Menu { wt, agent, has_agent, sel } => {
+            let (wt, agent, has_agent, sel) = (wt.clone(), *agent, *has_agent, *sel);
             draw_help(f, bottom);
-            draw_menu(f, app, &wt, sel);
+            draw_menu(f, app, &wt, agent, has_agent, sel);
         }
         Mode::NewBranch(input) => draw_input(f, bottom, &tr!("new worktree: branch"), input, &tr!("enter ok · esc cancels")),
         Mode::NewBase { branch, input } => {
@@ -62,13 +62,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             &tr!("D forces · any other key cancels"),
         ),
         Mode::ConfirmBranch(b) => draw_confirm(f, bottom, &tr!("delete branch {} too?", b), &tr!("y yes · D forces · other no")),
+        Mode::ConfirmClose(wt, agent) => draw_confirm(
+            f,
+            bottom,
+            &tr!("close {} in {}? it is still running", agent.label(), wt.name()),
+            &tr!("y yes · any other key no"),
+        ),
         Mode::ConfirmQuitAll => draw_confirm(f, bottom, &tr!("quit ALL sessions (claudes)?"), &tr!("y yes · any other key no")),
     }
 }
 
 fn row_lines(row: &Row, shown: Option<&(std::path::PathBuf, Kind)>, width: usize) -> Vec<Line<'static>> {
     let is_shown = shown.map(|(p, _)| p == &row.wt.path).unwrap_or(false);
-    let dot = if row.claude {
+    let dot = if row.claude_running() {
         Span::styled("● ", Style::new().fg(Color::Green))
     } else {
         Span::styled("○ ", Style::new().fg(Color::DarkGray))
@@ -106,7 +112,42 @@ fn row_lines(row: &Row, shown: Option<&(std::path::PathBuf, Kind)>, width: usize
     if row.shell {
         parts.push(Span::styled(" $", Style::new().fg(Color::DarkGray)));
     }
+    if row.agents.len() > 1 {
+        let running = row.agents.iter().filter(|a| a.running).count();
+        parts.push(Span::styled(format!(" {}", tr!("{}/{} agents", running, row.agents.len())), Style::new().fg(Color::Green)));
+    }
     vec![line1, Line::from(parts)]
+}
+
+/// One line under a worktree for each of its agents: `├ ● 2 ✳ task title ◀`.
+fn agent_line(agent: &Agent, last: bool, is_shown: bool, width: usize) -> Line<'static> {
+    let branch = if last { "  └ " } else { "  ├ " };
+    let dot = if agent.running {
+        Span::styled("● ", Style::new().fg(Color::Green))
+    } else {
+        Span::styled("○ ", Style::new().fg(Color::DarkGray))
+    };
+    let n = agent.kind.agent().unwrap_or(1).to_string();
+    let mut num_style = Style::new().fg(Color::Cyan);
+    if is_shown {
+        num_style = num_style.add_modifier(Modifier::BOLD);
+    }
+    let suffix = if is_shown { " ◀" } else { "" };
+    let used = 4 + 2 + n.chars().count() + 1 + suffix.chars().count();
+    let what = if agent.running {
+        agent.title.clone()
+    } else {
+        tr!("exited")
+    };
+    let what = truncate(&what, width.saturating_sub(used));
+    Line::from(vec![
+        Span::styled(branch, Style::new().fg(Color::DarkGray)),
+        dot,
+        Span::styled(n, num_style),
+        Span::raw(" "),
+        Span::styled(what, Style::new().dim()),
+        Span::styled(suffix, Style::new().fg(Color::Cyan)),
+    ])
 }
 
 fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
@@ -116,8 +157,20 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
         Line::from(Span::styled(tr!("+ new worktree"), Style::new().fg(Color::Green).bold())),
         Line::from(Span::styled("  n · enter", Style::new().dim())),
     ]);
-    let items: Vec<ListItem> = std::iter::once(new_item)
-        .chain(app.rows.iter().map(|r| ListItem::new(row_lines(r, app.shown.as_ref(), width))))
+    let shown = app.shown.as_ref();
+    let items: Vec<ListItem> = app
+        .entries
+        .iter()
+        .map(|e| match *e {
+            Entry::New => new_item.clone(),
+            Entry::Wt(i) => ListItem::new(row_lines(&app.rows[i], shown, width)),
+            Entry::Agent(i, kind) => {
+                let row = &app.rows[i];
+                let pos = row.agents.iter().position(|a| a.kind == kind).unwrap_or(0);
+                let is_shown = shown.is_some_and(|(p, k)| *p == row.wt.path && *k == kind);
+                ListItem::new(agent_line(&row.agents[pos], pos + 1 == row.agents.len(), is_shown, width))
+            }
+        })
         .collect();
     let list = List::new(items)
         .highlight_style(Style::new().bg(Color::Rgb(45, 50, 65)))
@@ -140,6 +193,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         line(&[("enter", tr!("menu")), ("tab", tr!("focus")), ("n", tr!("new"))]),
         line(&[("t", tr!("shell")), ("o", "IDE".into()), ("d", tr!("delete"))]),
         line(&[("q", tr!("detach")), ("Q", tr!("quit all"))]),
+        line(&[("a", tr!("new agent")), ("x", tr!("close agent"))]),
     ];
     f.render_widget(Paragraph::new(lines), area);
 }
@@ -171,13 +225,14 @@ fn draw_confirm(f: &mut Frame, area: Rect, question: &str, hint: &str) {
 }
 
 /// Action menu for `wt`, anchored below the selected row (or above when it doesn't fit).
-fn draw_menu(f: &mut Frame, app: &mut App, wt: &crate::git::Worktree, sel: usize) {
-    let items = menu_items(wt);
+fn draw_menu(f: &mut Frame, app: &mut App, wt: &crate::git::Worktree, agent: crate::tmux::Kind, has_agent: bool, sel: usize) {
+    let items = menu_items(wt, has_agent);
     let screen = f.area();
     let h = (items.len() as u16 + 2).min(screen.height);
-    let row = app.list.selected().unwrap_or(0).saturating_sub(app.list.offset()) as u16;
-    let row_top = app.list_area.y + row * ITEM_HEIGHT;
-    let below = row_top + ITEM_HEIGHT;
+    let selected = app.list.selected().unwrap_or(0);
+    let above: u16 = app.entries.iter().take(selected).skip(app.list.offset()).map(|e| e.height()).sum();
+    let row_top = app.list_area.y + above;
+    let below = row_top + app.entries.get(selected).map_or(2, |e| e.height());
     let y = if below + h <= screen.y + screen.height {
         below
     } else {
@@ -192,12 +247,12 @@ fn draw_menu(f: &mut Frame, app: &mut App, wt: &crate::git::Worktree, sel: usize
         .map(|(i, item)| {
             let selected = i == sel;
             let base = if selected { Style::new().bg(Color::Rgb(45, 50, 65)) } else { Style::new() };
-            let danger = matches!(item, crate::app::MenuItem::Delete);
+            let danger = matches!(item, crate::app::MenuItem::Delete | crate::app::MenuItem::CloseAgent);
             Line::from(vec![
                 Span::styled(if selected { "▶ " } else { "  " }, base.fg(Color::Cyan)),
                 Span::styled(format!("{}  ", item.key()), base.fg(Color::Cyan).bold()),
                 Span::styled(
-                    item.label(),
+                    item.label(agent),
                     if danger { base.fg(Color::Red) } else { base },
                 ),
             ])
