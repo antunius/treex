@@ -1,3 +1,4 @@
+use crate::{tr, trf};
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -32,7 +33,7 @@ pub fn open_ide(ide: &str, path: &Path) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("não consegui abrir a IDE ({prog})"))?;
+        .with_context(|| trf!("couldn't open the IDE ({prog})", "não consegui abrir a IDE ({prog})"))?;
     Ok(())
 }
 
@@ -41,8 +42,8 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
     let mut child = Command::new("pbcopy")
         .stdin(Stdio::piped())
         .spawn()
-        .context("pbcopy não disponível")?;
-    child.stdin.take().context("sem stdin")?.write_all(text.as_bytes())?;
+        .context(tr!("pbcopy not available", "pbcopy não disponível"))?;
+    child.stdin.take().context("no stdin")?.write_all(text.as_bytes())?;
     child.wait()?;
     Ok(())
 }
@@ -53,7 +54,7 @@ pub fn open_finder(path: &Path) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("não consegui abrir o Finder")?;
+        .context(tr!("couldn't open Finder", "não consegui abrir o Finder"))?;
     Ok(())
 }
 

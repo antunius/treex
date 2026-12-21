@@ -34,6 +34,16 @@ pub fn truncate(s: &str, max: usize) -> String {
     out
 }
 
+/// Compact elapsed time: `12s`, `3m`, `2h`, `4d`.
+pub fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +61,15 @@ mod tests {
         assert_eq!(sanitize("feat/login.page"), "feat-login-page");
         assert_eq!(sanitize("ml-learning"), "ml-learning");
         assert_eq!(sanitize("..."), "wt");
+    }
+
+    #[test]
+    fn formats_ago() {
+        assert_eq!(ago(5), "5s");
+        assert_eq!(ago(59), "59s");
+        assert_eq!(ago(60), "1m");
+        assert_eq!(ago(7200), "2h");
+        assert_eq!(ago(90000), "1d");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use crate::app::{App, ITEM_HEIGHT, Mode, Row, menu_items};
-use crate::tmux::Kind;
-use crate::util::truncate;
+use crate::hooks::{ClaudeState, now_secs};
+use crate::util::{ago, truncate};
+use crate::{tr, trf};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -18,23 +19,38 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let w = area.width.max(1) as usize;
         (m.chars().count().div_ceil(w) as u16 + 1).clamp(2, 6)
     });
-    let [header, list, msg, bottom] = Layout::vertical([
+    let details_h = if matches!(app.mode, Mode::Normal) && app.selected().is_some() { 3 } else { 0 };
+    let [header, list, details, msg, bottom] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
+        Constraint::Length(details_h),
         Constraint::Length(msg_h),
         Constraint::Length(bottom_h),
     ])
     .areas(area);
 
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(format!(" {}", app.repo_name), Style::new().bold().fg(Color::Cyan)),
-            Span::styled(format!("  {} wt", app.rows.len()), Style::new().dim()),
-        ])),
-        header,
-    );
+    let count = |s: ClaudeState| app.rows.iter().filter(|r| r.state == Some(s)).count();
+    let (waiting, working) = (count(ClaudeState::Waiting), count(ClaudeState::Working));
+    let unseen = app.rows.iter().filter(|r| app.unseen(r)).count();
+    let mut head = vec![
+        Span::styled(format!(" {}", app.repo_name), Style::new().bold().fg(Color::Cyan)),
+        Span::styled(format!("  {} wt", app.rows.len()), Style::new().dim()),
+    ];
+    if waiting > 0 {
+        head.push(Span::styled(format!(" {waiting}!"), Style::new().fg(Color::Red).bold()));
+    }
+    if unseen > 0 {
+        head.push(Span::styled(format!(" {unseen}●"), Style::new().fg(Color::Green).bold()));
+    }
+    if working > 0 {
+        head.push(Span::styled(format!(" {working}{}", spinner()), Style::new().fg(Color::Yellow)));
+    }
+    f.render_widget(Paragraph::new(Line::from(head)), header);
 
     draw_list(f, app, list);
+    if details_h > 0 {
+        draw_details(f, app, details);
+    }
 
     if let Some((m, is_err)) = &app.message {
         let style = if *is_err { Style::new().fg(Color::Red) } else { Style::new().fg(Color::Green) };
@@ -49,36 +65,112 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_help(f, bottom);
             draw_menu(f, app, &wt, sel);
         }
-        Mode::NewBranch(input) => draw_input(f, bottom, "nova worktree: branch", input, "enter ok · esc cancela"),
+        Mode::NewBranch(input) => draw_input(
+            f,
+            bottom,
+            tr!("new worktree: branch", "nova worktree: branch"),
+            input,
+            tr!("enter ok · esc cancels", "enter ok · esc cancela"),
+        ),
         Mode::NewBase { branch, input } => {
-            draw_input(f, bottom, &format!("{branch} a partir de"), input, "enter cria · esc cancela")
+            draw_input(
+            f,
+            bottom,
+            &trf!("{branch} from", "{branch} a partir de"),
+            input,
+            tr!("enter creates · esc cancels", "enter cria · esc cancela"),
+        )
         }
-        Mode::ConfirmDelete(wt) => draw_confirm(f, bottom, &format!("deletar {}?", wt.name()), "y sim · qualquer tecla não"),
+        Mode::ConfirmDelete(wt) => draw_confirm(
+            f,
+            bottom,
+            &trf!("delete {}?", "deletar {}?", wt.name()),
+            tr!("y yes · any other key no", "y sim · qualquer tecla não"),
+        ),
         Mode::ConfirmForce(wt) => draw_confirm(
             f,
             bottom,
-            &format!("{} tem mudanças não commitadas!", wt.name()),
-            "D força · qualquer tecla cancela",
+            &trf!("{} has uncommitted changes!", "{} tem mudanças não commitadas!", wt.name()),
+            tr!("D forces · any other key cancels", "D força · qualquer tecla cancela"),
         ),
-        Mode::ConfirmBranch(b) => draw_confirm(f, bottom, &format!("apagar branch {b} também?"), "y sim · D força · outra não"),
-        Mode::ConfirmQuitAll => draw_confirm(f, bottom, "encerrar TODAS as sessões (claudes)?", "y sim · qualquer tecla não"),
+        Mode::ConfirmBranch(b) => draw_confirm(
+            f,
+            bottom,
+            &trf!("delete branch {b} too?", "apagar branch {b} também?"),
+            tr!("y yes · D forces · other no", "y sim · D força · outra não"),
+        ),
+        Mode::ConfirmQuitAll => draw_confirm(
+            f,
+            bottom,
+            tr!("end ALL sessions (claudes)?", "encerrar TODAS as sessões (claudes)?"),
+            tr!("y yes · any other key no", "y sim · qualquer tecla não"),
+        ),
     }
 }
 
-fn row_lines(row: &Row, shown: Option<&(std::path::PathBuf, Kind)>, width: usize) -> Vec<Line<'static>> {
-    let is_shown = shown.map(|(p, _)| p == &row.wt.path).unwrap_or(false);
-    let dot = if row.claude {
-        Span::styled("● ", Style::new().fg(Color::Green))
-    } else {
-        Span::styled("○ ", Style::new().fg(Color::DarkGray))
-    };
+/// Braille spinner frame, advancing every 100ms.
+fn spinner() -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    FRAMES[(ms / 100) as usize % FRAMES.len()]
+}
+
+/// Icon for the claude of a row.
+fn state_icon(app: &App, row: &Row) -> Span<'static> {
+    if !row.claude {
+        return Span::styled("○ ", Style::new().fg(Color::DarkGray));
+    }
+    match row.state {
+        Some(ClaudeState::Working) => Span::styled(format!("{} ", spinner()), Style::new().fg(Color::Yellow)),
+        Some(ClaudeState::Waiting) => Span::styled("! ", Style::new().fg(Color::Red).bold()),
+        Some(ClaudeState::Done) if app.unseen(row) => Span::styled("● ", Style::new().fg(Color::Green).bold()),
+        Some(ClaudeState::Done) | Some(ClaudeState::Idle) => Span::styled("● ", Style::new().fg(Color::Green).dim()),
+        Some(ClaudeState::Exited) => Span::styled("○ ", Style::new().fg(Color::DarkGray)),
+        // claude started without the hooks (older pane): running, state unknown
+        None => Span::styled("● ", Style::new().fg(Color::Blue).dim()),
+    }
+}
+
+/// Seconds since the claude state last changed, for the states where it matters.
+fn state_age(row: &Row) -> Option<u64> {
+    match row.state? {
+        ClaudeState::Working | ClaudeState::Waiting | ClaudeState::Done => {
+            row.state_at.map(|t| now_secs().saturating_sub(t))
+        }
+        _ => None,
+    }
+}
+
+fn row_lines(app: &App, row: &Row, width: usize) -> Vec<Line<'static>> {
+    let is_shown = app.shown.as_ref().map(|(p, _)| p == &row.wt.path).unwrap_or(false);
+    let unseen = app.unseen(row);
     let mut name_style = Style::new();
     if is_shown {
         name_style = name_style.fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    } else if unseen || row.state == Some(ClaudeState::Waiting) {
+        name_style = name_style.add_modifier(Modifier::BOLD);
     }
     let suffix = if is_shown { " ◀" } else { "" };
-    let name = truncate(&row.wt.name(), width.saturating_sub(4 + suffix.chars().count()));
-    let line1 = Line::from(vec![dot, Span::styled(name, name_style), Span::styled(suffix, Style::new().fg(Color::Cyan))]);
+    let age = state_age(row).map(ago).unwrap_or_default();
+    let age_style = match row.state {
+        Some(ClaudeState::Waiting) => Style::new().fg(Color::Red),
+        Some(ClaudeState::Working) => Style::new().fg(Color::Yellow).dim(),
+        _ => Style::new().dim(),
+    };
+    // 1 col for the highlight symbol, 2 for the icon
+    let room = width.saturating_sub(3 + suffix.chars().count() + if age.is_empty() { 0 } else { age.len() + 1 });
+    let name = truncate(&row.wt.name(), room);
+    let pad = room.saturating_sub(name.chars().count()) + usize::from(!age.is_empty());
+    let line1 = Line::from(vec![
+        state_icon(app, row),
+        Span::styled(name, name_style),
+        Span::styled(suffix, Style::new().fg(Color::Cyan)),
+        Span::raw(" ".repeat(if age.is_empty() { 0 } else { pad })),
+        Span::styled(age, age_style),
+    ]);
 
     let mut parts: Vec<Span> = vec![Span::raw("  ")];
     if row.wt.prunable {
@@ -89,12 +181,25 @@ fn row_lines(row: &Row, shown: Option<&(std::path::PathBuf, Kind)>, width: usize
         } else {
             parts.push(Span::styled(format!("{}M", s.changed), Style::new().fg(Color::Yellow)));
         }
+        if let Some(base) = &s.base {
+            if s.base_ahead > 0 || s.base_behind > 0 {
+                parts.push(Span::styled(format!(" {}", truncate(base, 10)), Style::new().dim()));
+            }
+            if s.base_ahead > 0 {
+                parts.push(Span::styled(format!("↑{}", s.base_ahead), Style::new().fg(Color::Green)));
+            }
+            if s.base_behind > 0 {
+                parts.push(Span::styled(format!("↓{}", s.base_behind), Style::new().fg(Color::Yellow)));
+            }
+        }
         if s.ahead > 0 {
-            parts.push(Span::styled(format!(" ↑{}", s.ahead), Style::new().fg(Color::Magenta)));
+            parts.push(Span::styled(format!(" ⇡{}", s.ahead), Style::new().fg(Color::Magenta)));
         }
         if s.behind > 0 {
-            parts.push(Span::styled(format!(" ↓{}", s.behind), Style::new().fg(Color::Magenta)));
+            parts.push(Span::styled(format!(" ⇣{}", s.behind), Style::new().fg(Color::Magenta)));
         }
+    } else {
+        parts.push(Span::styled("…", Style::new().fg(Color::DarkGray)));
     }
     if row.wt.is_main {
         parts.push(Span::styled(" main", Style::new().fg(Color::Blue)));
@@ -108,15 +213,67 @@ fn row_lines(row: &Row, shown: Option<&(std::path::PathBuf, Kind)>, width: usize
     vec![line1, Line::from(parts)]
 }
 
+/// Spelled-out status of the selected worktree, above the help.
+fn draw_details(f: &mut Frame, app: &App, area: Rect) {
+    let Some(row) = app.selected() else { return };
+    let w = area.width as usize;
+    let dim = Style::new().dim();
+    let git_line = match &row.status {
+        _ if row.wt.prunable => tr!("folder no longer exists", "pasta não existe mais").to_string(),
+        None => tr!("git status…", "status git…").to_string(),
+        Some(s) => {
+            let mut v = Vec::new();
+            if let Some(b) = &s.base {
+                v.push(match (s.base_ahead, s.base_behind) {
+                    (0, 0) => trf!("up to date with {b}", "em dia com {b}"),
+                    (a, 0) => trf!("{a} ahead of {b}", "{a} à frente de {b}"),
+                    (0, b2) => trf!("{b2} behind {b}", "{b2} atrás de {b}"),
+                    (a, b2) => format!("{b}: +{a} −{b2}"),
+                });
+            }
+            if s.ahead > 0 || s.behind > 0 {
+                v.push(format!("origin ⇡{} ⇣{}", s.ahead, s.behind));
+            }
+            if v.is_empty() {
+                v.push(if s.changed == 0 {
+                    tr!("clean", "limpa").into()
+                } else {
+                    trf!("{} changed files", "{} arquivos alterados", s.changed)
+                });
+            }
+            v.join(" · ")
+        }
+    };
+    let claude_line = match (row.claude, row.state) {
+        (false, _) => tr!("claude: not started", "claude: não iniciado").to_string(),
+        (true, None) => tr!("claude: no status yet", "claude: sem status ainda").to_string(),
+        (true, Some(st)) => match state_age(row) {
+            Some(a) => trf!("claude: {} for {}", "claude: {} há {}", st.describe(), ago(a)),
+            None => format!("claude: {}", st.describe()),
+        },
+    };
+    let claude_style = match row.state {
+        Some(ClaudeState::Waiting) if row.claude => Style::new().fg(Color::Red),
+        Some(ClaudeState::Working) if row.claude => Style::new().fg(Color::Yellow),
+        _ => dim,
+    };
+    let lines = vec![
+        Line::from(Span::styled("─".repeat(w), Style::new().fg(Color::DarkGray))),
+        Line::from(Span::styled(truncate(&git_line, w), dim)),
+        Line::from(Span::styled(truncate(&claude_line, w), claude_style)),
+    ];
+    f.render_widget(Paragraph::new(lines), area);
+}
+
 fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     app.list_area = area;
     let width = area.width as usize;
     let new_item = ListItem::new(vec![
-        Line::from(Span::styled("+ nova worktree", Style::new().fg(Color::Green).bold())),
+        Line::from(Span::styled(tr!("+ new worktree", "+ nova worktree"), Style::new().fg(Color::Green).bold())),
         Line::from(Span::styled("  n · enter", Style::new().dim())),
     ]);
     let items: Vec<ListItem> = std::iter::once(new_item)
-        .chain(app.rows.iter().map(|r| ListItem::new(row_lines(r, app.shown.as_ref(), width))))
+        .chain(app.rows.iter().map(|r| ListItem::new(row_lines(app, r, width))))
         .collect();
     let list = List::new(items)
         .highlight_style(Style::new().bg(Color::Rgb(45, 50, 65)))
@@ -128,9 +285,9 @@ fn draw_help(f: &mut Frame, area: Rect) {
     let k = |s: &'static str| Span::styled(s, Style::new().fg(Color::Cyan).bold());
     let d = |s: &'static str| Span::styled(s, Style::new().dim());
     let lines = vec![
-        Line::from(vec![k("enter"), d(" menu  "), k("tab"), d(" entra  "), k("n"), d(" nova")]),
-        Line::from(vec![k("t"), d(" shell  "), k("o"), d(" IDE  "), k("d"), d(" deleta")]),
-        Line::from(vec![k("q"), d(" sai  "), k("Q"), d(" encerra tudo")]),
+        Line::from(vec![k("enter"), d(" menu  "), k("tab"), d(tr!(" enter  ", " entra  ")), k("n"), d(tr!(" new", " nova"))]),
+        Line::from(vec![k("t"), d(" shell  "), k("o"), d(" IDE  "), k("d"), d(tr!(" delete", " deleta"))]),
+        Line::from(vec![k("w"), d(tr!(" next  ", " próxima  ")), k("q"), d(tr!(" quit  ", " sai  ")), k("Q"), d(tr!(" end", " fim"))]),
     ];
     f.render_widget(Paragraph::new(lines), area);
 }

@@ -1,3 +1,4 @@
+use crate::{tr, trf};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,8 +30,13 @@ impl Worktree {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Status {
     pub changed: usize,
+    /// Against the upstream.
     pub ahead: u32,
     pub behind: u32,
+    /// Ref the branch is compared to (the base it was created from), if any.
+    pub base: Option<String>,
+    pub base_ahead: u32,
+    pub base_behind: u32,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -41,7 +47,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         // Never hang waiting for credentials (pull/fetch run without a terminal).
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .context("falha ao executar git")?;
+        .context(tr!("failed to run git", "falha ao executar git"))?;
     if !out.status.success() {
         // Only git's own message (without the long paths of the command line).
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -105,15 +111,24 @@ pub fn parse_status(text: &str) -> Status {
     s
 }
 
+/// Parse `git rev-list --left-right --count A...B` -> (left, right).
+pub fn parse_left_right(text: &str) -> Option<(u32, u32)> {
+    let mut it = text.split_whitespace().map(|n| n.parse::<u32>());
+    match (it.next(), it.next()) {
+        (Some(Ok(l)), Some(Ok(r))) => Some((l, r)),
+        _ => None,
+    }
+}
+
 /// Main worktree root for any path inside a repo (or inside one of its worktrees).
 pub fn repo_root(path: &Path) -> Result<PathBuf> {
     git(path, &["rev-parse", "--git-dir"])
-        .with_context(|| format!("{} não é um repositório git", path.display()))?;
+        .with_context(|| trf!("{} is not a git repository", "{} não é um repositório git", path.display()))?;
     let list = list_worktrees(path)?;
     list.into_iter()
         .next()
         .map(|w| w.path)
-        .context("nenhuma worktree encontrada")
+        .context(tr!("no worktree found", "nenhuma worktree encontrada"))
 }
 
 pub fn list_worktrees(root: &Path) -> Result<Vec<Worktree>> {
@@ -122,6 +137,43 @@ pub fn list_worktrees(root: &Path) -> Result<Vec<Worktree>> {
 
 pub fn status(path: &Path) -> Result<Status> {
     Ok(parse_status(&git(path, &["status", "--porcelain=2", "--branch"])?))
+}
+
+/// Status plus the counts against the base of the worktree's branch.
+pub fn full_status(root: &Path, wt: &Worktree) -> Result<Status> {
+    let mut s = status(&wt.path)?;
+    if let (Some(branch), false) = (&wt.branch, wt.is_main) {
+        let base = base_of(root, branch);
+        if &base != branch {
+            if let Ok((ahead, behind)) = base_counts(&wt.path, &base) {
+                s.base_ahead = ahead;
+                s.base_behind = behind;
+                s.base = Some(base);
+            }
+        }
+    }
+    Ok(s)
+}
+
+/// Remember the base a branch was created from (`branch.<b>.treexBase`).
+pub fn set_base(root: &Path, branch: &str, base: &str) -> Result<()> {
+    git(root, &["config", &format!("branch.{branch}.treexBase"), base])?;
+    Ok(())
+}
+
+/// Base recorded at creation, else the default branch.
+pub fn base_of(root: &Path, branch: &str) -> String {
+    match git(root, &["config", "--get", &format!("branch.{branch}.treexBase")]) {
+        Ok(b) if !b.trim().is_empty() => b.trim().to_string(),
+        _ => default_branch(root),
+    }
+}
+
+/// (ahead, behind) of HEAD relative to `base`.
+pub fn base_counts(path: &Path, base: &str) -> Result<(u32, u32)> {
+    let out = git(path, &["rev-list", "--left-right", "--count", &format!("{base}...HEAD")])?;
+    let (behind, ahead) = parse_left_right(&out).context(tr!("unexpected rev-list output", "saída inesperada do rev-list"))?;
+    Ok((ahead, behind))
 }
 
 pub fn current_branch(root: &Path) -> Result<String> {
@@ -159,7 +211,7 @@ pub fn pull(path: &Path, branch: Option<&str>) -> Result<String> {
     let out = if has_upstream(path) {
         git(path, &["pull", "--ff-only"])?
     } else {
-        let Some(b) = branch else { bail!("worktree em detached HEAD: sem branch para dar pull") };
+        let Some(b) = branch else { bail!(tr!("worktree on a detached HEAD: no branch to pull", "worktree em detached HEAD: sem branch para dar pull")) };
         git(path, &["pull", "--ff-only", "origin", b])?
     };
     Ok(summary(&out))
@@ -183,7 +235,8 @@ pub fn valid_branch_name(root: &Path, branch: &str) -> bool {
     !branch.trim().is_empty() && git(root, &["check-ref-format", "--branch", branch]).is_ok()
 }
 
-/// Create a worktree at `dir`. Checks out `branch` if it exists, otherwise creates it from `base`.
+/// Create a worktree at `dir`. Checks out `branch` if it exists, otherwise creates it from `base`
+/// (and records `base` for the ahead/behind counts).
 pub fn add_worktree(root: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
@@ -193,6 +246,9 @@ pub fn add_worktree(root: &Path, dir: &Path, branch: &str, base: &str) -> Result
         git(root, &["worktree", "add", &dir_s, branch])?;
     } else {
         git(root, &["worktree", "add", "-b", branch, &dir_s, base])?;
+        if base != "HEAD" {
+            let _ = set_base(root, branch, base);
+        }
     }
     Ok(())
 }
@@ -260,12 +316,20 @@ worktree /gone\nHEAD ddd\nbranch refs/heads/old\nprunable gitdir file points to 
     }
 
     #[test]
+    fn parses_left_right() {
+        assert_eq!(parse_left_right("5\t2\n"), Some((5, 2)));
+        assert_eq!(parse_left_right("0 0"), Some((0, 0)));
+        assert_eq!(parse_left_right(""), None);
+        assert_eq!(parse_left_right("x 1"), None);
+    }
+
+    #[test]
     fn parses_status() {
         let s = parse_status(
             "# branch.oid abc\n# branch.head feat\n# branch.upstream origin/feat\n# branch.ab +2 -1\n\
 1 .M N... 100644 100644 100644 a b src/x.rs\n? new.txt\n",
         );
-        assert_eq!(s, Status { changed: 2, ahead: 2, behind: 1 });
+        assert_eq!(s, Status { changed: 2, ahead: 2, behind: 1, ..Status::default() });
         assert_eq!(parse_status("# branch.head main\n"), Status::default());
     }
 }

@@ -1,6 +1,8 @@
 use crate::config::Config;
 use crate::git::{self, Status, Worktree};
+use crate::hooks::{ClaudeState, now_secs};
 use crate::launch;
+use crate::{tr, trf};
 use crate::tmux::Kind;
 use crate::workspace::Workspace;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -12,8 +14,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 const SHOW_DEBOUNCE: Duration = Duration::from_millis(150);
-const REFRESH_EVERY: Duration = Duration::from_secs(3);
-/// Every list item (the "+ nova" one included) is two lines tall.
+/// Worktree list + pane states (cheap: two commands).
+const REFRESH_EVERY: Duration = Duration::from_secs(1);
+/// git status of every worktree, in a background thread.
+const STATUS_EVERY: Duration = Duration::from_secs(3);
+/// Every list item (the "+ new" one included) is two lines tall.
 pub const ITEM_HEIGHT: u16 = 2;
 
 #[derive(Debug, Clone)]
@@ -22,6 +27,9 @@ pub struct Row {
     pub status: Option<Status>,
     pub claude: bool,
     pub shell: bool,
+    /// State reported by the claude hooks, and when it changed (unix secs).
+    pub state: Option<ClaudeState>,
+    pub state_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,15 +61,15 @@ impl MenuItem {
     }
     pub fn label(self) -> &'static str {
         match self {
-            MenuItem::Claude => "Entrar no claude",
-            MenuItem::Shell => "Abrir shell",
-            MenuItem::Ide => "Abrir na IDE",
+            MenuItem::Claude => tr!("Go to claude", "Entrar no claude"),
+            MenuItem::Shell => tr!("Open shell", "Abrir shell"),
+            MenuItem::Ide => tr!("Open in IDE", "Abrir na IDE"),
             MenuItem::Pull => "Pull (origin)",
             MenuItem::Fetch => "Fetch",
-            MenuItem::RestartClaude => "Reiniciar claude",
-            MenuItem::CopyPath => "Copiar caminho",
-            MenuItem::Finder => "Abrir no Finder",
-            MenuItem::Delete => "Deletar worktree",
+            MenuItem::RestartClaude => tr!("Restart claude", "Reiniciar claude"),
+            MenuItem::CopyPath => tr!("Copy path", "Copiar caminho"),
+            MenuItem::Finder => tr!("Open in Finder", "Abrir no Finder"),
+            MenuItem::Delete => tr!("Delete worktree", "Deletar worktree"),
         }
     }
 }
@@ -101,6 +109,7 @@ pub enum Mode {
 
 /// (label for the message, result) of a background git job.
 type JobResult = (String, Result<String, String>);
+type StatusResult = Vec<(PathBuf, Option<Status>)>;
 
 pub struct App {
     pub cfg: Config,
@@ -108,7 +117,7 @@ pub struct App {
     pub repo_name: String,
     pub ws: Workspace,
     pub rows: Vec<Row>,
-    /// Index 0 is the "+ nova worktree" item; worktree i is at index i + 1.
+    /// Index 0 is the "+ new worktree" item; worktree i is at index i + 1.
     pub list: ListState,
     pub mode: Mode,
     pub message: Option<(String, bool)>,
@@ -122,6 +131,12 @@ pub struct App {
     last_refresh: Instant,
     jobs_tx: Sender<JobResult>,
     jobs_rx: Receiver<JobResult>,
+    status_tx: Sender<StatusResult>,
+    status_rx: Receiver<StatusResult>,
+    status_busy: bool,
+    last_status: Instant,
+    /// When each worktree was last in the slot (unix secs): a `Done` after that is unseen.
+    last_seen: HashMap<PathBuf, u64>,
     pub quit: bool,
 }
 
@@ -132,6 +147,7 @@ impl App {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         let (jobs_tx, jobs_rx) = channel();
+        let (status_tx, status_rx) = channel();
         let mut app = Self {
             cfg,
             root,
@@ -149,9 +165,15 @@ impl App {
             last_refresh: Instant::now(),
             jobs_tx,
             jobs_rx,
+            status_tx,
+            status_rx,
+            status_busy: false,
+            last_status: Instant::now(),
+            last_seen: HashMap::new(),
             quit: false,
         };
         app.refresh();
+        app.refresh_status();
         // Reattaching: select whatever is already in the slot. Fresh start: show main.
         let idx = app
             .shown
@@ -169,7 +191,7 @@ impl App {
         self.list.selected().unwrap_or(0)
     }
 
-    /// True when the "+ nova worktree" item is selected.
+    /// True when the "+ new worktree" item is selected.
     pub fn on_new_item(&self) -> bool {
         self.sel_index() == 0
     }
@@ -191,6 +213,8 @@ impl App {
         self.message = Some((msg.to_string(), true));
     }
 
+    /// Reload the worktree list and the panes (claude/shell, hook states). Git status is
+    /// kept from the last background run; see `refresh_status`.
     pub fn refresh(&mut self) {
         self.last_refresh = Instant::now();
         let wts = match git::list_worktrees(&self.root) {
@@ -198,16 +222,23 @@ impl App {
             Err(e) => return self.error(e),
         };
         let panes = self.ws.panes().unwrap_or_default();
-        let has = |p: &PathBuf, k: Kind| {
-            panes.iter().any(|x| x.kind == Some(k) && x.wt_path.as_ref() == Some(p))
+        let find = |p: &PathBuf, k: Kind| {
+            panes.iter().find(|x| x.kind == Some(k) && x.wt_path.as_ref() == Some(p))
         };
+        let old: HashMap<PathBuf, Option<Status>> =
+            self.rows.drain(..).map(|r| (r.wt.path, r.status)).collect();
         self.rows = wts
             .into_iter()
-            .map(|wt| Row {
-                status: if wt.prunable { None } else { git::status(&wt.path).ok() },
-                claude: has(&wt.path, Kind::Claude),
-                shell: has(&wt.path, Kind::Shell),
-                wt,
+            .map(|wt| {
+                let claude = find(&wt.path, Kind::Claude);
+                Row {
+                    status: old.get(&wt.path).cloned().flatten(),
+                    claude: claude.is_some(),
+                    shell: find(&wt.path, Kind::Shell).is_some(),
+                    state: claude.and_then(|p| p.state),
+                    state_at: claude.and_then(|p| p.state_at),
+                    wt,
+                }
             })
             .collect();
         self.shown = self
@@ -218,10 +249,58 @@ impl App {
             .and_then(|s| Some((s.wt_path?, s.kind?)));
         if let Some((p, k)) = &self.shown {
             self.last_kind.insert(p.clone(), *k);
+            // what is in the slot counts as seen
+            self.last_seen.insert(p.clone(), now_secs());
         }
         let total = self.rows.len() + 1;
         if self.sel_index() >= total {
             self.list.select(Some(total - 1));
+        }
+    }
+
+    /// Recompute git status of every worktree in a background thread (one run at a time).
+    pub fn refresh_status(&mut self) {
+        self.last_status = Instant::now();
+        if self.status_busy {
+            return;
+        }
+        self.status_busy = true;
+        let (root, wts) = (self.root.clone(), self.rows.iter().map(|r| r.wt.clone()).collect::<Vec<_>>());
+        let tx = self.status_tx.clone();
+        std::thread::spawn(move || {
+            let res = wts
+                .into_iter()
+                .map(|wt| {
+                    let s = if wt.prunable { None } else { git::full_status(&root, &wt).ok() };
+                    (wt.path, s)
+                })
+                .collect();
+            let _ = tx.send(res);
+        });
+    }
+
+    /// Finished and not looked at since (and not on screen right now).
+    pub fn unseen(&self, row: &Row) -> bool {
+        let shown = self.shown.as_ref().is_some_and(|(p, _)| p == &row.wt.path);
+        row.state == Some(ClaudeState::Done)
+            && !shown
+            && row.state_at.unwrap_or(0) > self.last_seen.get(&row.wt.path).copied().unwrap_or(0)
+    }
+
+    /// Select the next worktree that needs the user: waiting first, then unseen done.
+    fn next_attention(&mut self) {
+        let n = self.rows.len();
+        let cur = self.sel_index().saturating_sub(1);
+        // the rows after the current one (the current one is excluded), wrapping around
+        let order: Vec<usize> = (1..n).map(|d| (cur + d) % n).collect();
+        let pick = order
+            .iter()
+            .find(|&&i| self.rows[i].state == Some(ClaudeState::Waiting))
+            .or_else(|| order.iter().find(|&&i| self.unseen(&self.rows[i])))
+            .copied();
+        match pick {
+            Some(i) => self.select_index(i + 1),
+            None => self.info(tr!("no worktree is waiting for you", "nenhuma worktree esperando você")),
         }
     }
 
@@ -233,6 +312,15 @@ impl App {
                 Err(e) => self.error(format!("{label}: {e}")),
             }
             self.refresh();
+            self.refresh_status();
+        }
+        while let Ok(res) = self.status_rx.try_recv() {
+            self.status_busy = false;
+            for (path, s) in res {
+                if let Some(r) = self.rows.iter_mut().find(|r| r.wt.path == path) {
+                    r.status = s;
+                }
+            }
         }
         if let Some(t) = self.pending_show {
             if t.elapsed() >= SHOW_DEBOUNCE {
@@ -243,6 +331,9 @@ impl App {
         if self.last_refresh.elapsed() >= REFRESH_EVERY {
             self.refresh();
         }
+        if self.last_status.elapsed() >= STATUS_EVERY {
+            self.refresh_status();
+        }
     }
 
     /// Put the selected worktree in the slot (kind None = last used, default claude).
@@ -251,11 +342,15 @@ impl App {
         // C-t toggles outside the TUI: remember what the slot shows before swapping it out.
         if let Ok(Some(s)) = self.ws.slot() {
             if let (Some(p), Some(k)) = (s.wt_path, s.kind) {
+                self.last_seen.insert(p.clone(), now_secs());
                 self.last_kind.insert(p, k);
             }
         }
         if row.wt.prunable {
-            self.error("worktree prunable: a pasta não existe mais (d para remover)");
+            self.error(tr!(
+                "prunable worktree: its folder no longer exists (d removes it)",
+                "worktree prunable: a pasta não existe mais (d para remover)"
+            ));
             return false;
         }
         let kind = kind
@@ -313,7 +408,10 @@ impl App {
     fn start_new(&mut self) {
         if !git::has_commits(&self.root) {
             return self.error(
-                "o repositório ainda não tem commits. Faça o primeiro commit antes de criar worktrees.",
+                tr!(
+                    "the repository has no commits yet. Make the first commit before creating worktrees.",
+                    "o repositório ainda não tem commits. Faça o primeiro commit antes de criar worktrees."
+                ),
             );
         }
         self.mode = Mode::NewBranch(String::new());
@@ -351,7 +449,7 @@ impl App {
             MenuItem::Claude => self.enter(Some(Kind::Claude)),
             MenuItem::Shell => self.enter(Some(Kind::Shell)),
             MenuItem::Ide => match launch::open_ide(&self.cfg.ide, &wt.path) {
-                Ok(()) => self.info(format!("abrindo {name} na IDE…")),
+                Ok(()) => self.info(trf!("opening {name} in the IDE…", "abrindo {name} na IDE…")),
                 Err(e) => self.error(e),
             },
             MenuItem::Pull => {
@@ -365,12 +463,12 @@ impl App {
             MenuItem::RestartClaude => match self.ws.restart(&wt.path, &name, Kind::Claude) {
                 Ok(_) => {
                     self.enter(Some(Kind::Claude));
-                    self.info(format!("claude reiniciado em {name}"));
+                    self.info(trf!("claude restarted in {name}", "claude reiniciado em {name}"));
                 }
                 Err(e) => self.error(e),
             },
             MenuItem::CopyPath => match launch::copy_to_clipboard(&wt.path.to_string_lossy()) {
-                Ok(()) => self.info("caminho copiado"),
+                Ok(()) => self.info(tr!("path copied", "caminho copiado")),
                 Err(e) => self.error(e),
             },
             MenuItem::Finder => {
@@ -378,7 +476,7 @@ impl App {
                     self.error(e);
                 }
             }
-            MenuItem::Delete if wt.is_main => self.error("a worktree principal não pode ser deletada"),
+            MenuItem::Delete if wt.is_main => self.error(tr!("the main worktree can't be deleted", "a worktree principal não pode ser deletada")),
             MenuItem::Delete => return Mode::ConfirmDelete(wt),
         }
         Mode::Normal
@@ -450,7 +548,7 @@ impl App {
                 KeyCode::Enter => {
                     let b = input.trim().to_string();
                     if !git::valid_branch_name(&self.root, &b) {
-                        self.error(format!("nome de branch inválido: '{b}'"));
+                        self.error(trf!("invalid branch name: '{b}'", "nome de branch inválido: '{b}'"));
                         Mode::NewBranch(input)
                     } else {
                         let base = git::default_branch(&self.root);
@@ -502,9 +600,9 @@ impl App {
                 KeyCode::Char('y') | KeyCode::Char('s') | KeyCode::Char('D') => {
                     let force = key.code == KeyCode::Char('D');
                     match git::delete_branch(&self.root, &branch, force) {
-                        Ok(()) => self.info(format!("branch {branch} apagada")),
+                        Ok(()) => self.info(trf!("branch {branch} deleted", "branch {branch} apagada")),
                         Err(_) if !force => {
-                            self.error(format!("{branch} não está mergeada. D força"));
+                            self.error(trf!("{branch} is not merged. D forces", "{branch} não está mergeada. D força"));
                             return self.mode = Mode::ConfirmBranch(branch);
                         }
                         Err(e) => self.error(e),
@@ -550,9 +648,11 @@ impl App {
                 }
             }
             KeyCode::Char('Q') => self.mode = Mode::ConfirmQuitAll,
+            KeyCode::Char('w') => self.next_attention(),
             KeyCode::Char('r') => {
                 self.refresh();
-                self.info("atualizado");
+                self.refresh_status();
+                self.info(tr!("refreshed", "atualizado"));
             }
             // The menu's letter shortcuts also work straight from the list.
             KeyCode::Char(c) => {
@@ -569,7 +669,7 @@ impl App {
     fn create(&mut self, branch: &str, base: &str) {
         let dir = self.cfg.worktree_path(&self.root, branch);
         if dir.exists() {
-            return self.error(format!("já existe: {}", dir.display()));
+            return self.error(trf!("already exists: {}", "já existe: {}", dir.display()));
         }
         let base = if base.is_empty() { "HEAD" } else { base };
         if let Err(e) = git::add_worktree(&self.root, &dir, branch, base) {
@@ -577,13 +677,14 @@ impl App {
         }
         let copied = git::copy_files(&self.root, &dir, &self.cfg.copy_files).unwrap_or_default();
         self.refresh();
+        self.refresh_status();
         // git may report the canonical path; match on that.
         let canon = dir.canonicalize().unwrap_or(dir.clone());
         self.select_path(&canon);
         self.select_path(&dir);
         self.enter(Some(Kind::Claude));
         let extra = if copied.is_empty() { String::new() } else { format!(" (+{})", copied.join(", ")) };
-        self.info(format!("criada {branch}{extra}"));
+        self.info(trf!("created {branch}{extra}", "criada {branch}{extra}"));
     }
 
     fn delete(&mut self, wt: &Worktree, force: bool) -> Mode {
@@ -611,7 +712,7 @@ impl App {
                 Mode::Normal
             }
             Ok(()) => {
-                self.info(format!("{} removida", wt.name()));
+                self.info(trf!("{} removed", "{} removida", wt.name()));
                 match &wt.branch {
                     Some(b) => Mode::ConfirmBranch(b.clone()),
                     None => Mode::Normal,
@@ -644,8 +745,8 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), items.len());
         // and none clash with list-only keys
-        for k in ['j', 'k', 'g', 'G', 'l', 't', 'n', 'q', 'Q', 'r', 'h'] {
-            assert!(!keys.contains(&k), "tecla {k} duplicada");
+        for k in ['j', 'k', 'g', 'G', 'l', 't', 'n', 'q', 'Q', 'r', 'h', 'w'] {
+            assert!(!keys.contains(&k), "duplicate key {k}");
         }
     }
 

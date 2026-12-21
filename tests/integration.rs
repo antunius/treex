@@ -7,7 +7,7 @@ use treex::workspace::Workspace;
 
 fn sh(dir: &Path, cmd: &str) {
     let ok = Command::new("sh").arg("-c").arg(cmd).current_dir(dir).status().unwrap().success();
-    assert!(ok, "falhou: {cmd}");
+    assert!(ok, "failed: {cmd}");
 }
 
 /// Temp dir containing `repo/` with one commit. Returns (tempdir guard, canonical repo path).
@@ -75,7 +75,7 @@ fn existing_branch_is_checked_out_not_created() {
 #[test]
 fn slot_swaps_panes_and_keeps_them_alive() {
     if !treex::tmux::installed() {
-        eprintln!("tmux ausente, pulando");
+        eprintln!("tmux missing, skipping");
         return;
     }
     let (_tmp, repo) = temp_repo();
@@ -174,7 +174,7 @@ fn pull_fast_forwards_worktree_with_and_without_upstream() {
     let before = |p: &Path| String::from_utf8(Command::new("git").arg("-C").arg(p).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap();
     let main_before = before(&clone);
     let out = git::pull(&clone, Some("main")).unwrap();
-    assert_ne!(before(&clone), main_before, "pull não avançou a main ({out})");
+    assert_ne!(before(&clone), main_before, "pull did not advance main ({out})");
 
     assert!(!git::has_upstream(&wt_feat));
     let feat_before = before(&wt_feat);
@@ -211,6 +211,82 @@ fn restart_keeps_pane_id_and_replaces_process() {
         // still tagged and still in the slot
         let s = ws.slot().unwrap().unwrap();
         assert_eq!((s.id, s.kind), (id, Some(Kind::Claude)));
+    });
+    let _ = t.run(&["kill-server"]);
+    result.unwrap();
+}
+
+#[test]
+fn counts_commits_against_recorded_base() {
+    let (_tmp, repo) = temp_repo();
+    sh(&repo, "git branch dev");
+    let dir = repo.parent().unwrap().join("wt-feat");
+    git::add_worktree(&repo, &dir, "feat", "dev").unwrap();
+    assert_eq!(git::base_of(&repo, "feat"), "dev");
+    // a branch created elsewhere falls back to the default branch
+    sh(&repo, "git branch other");
+    assert_eq!(git::base_of(&repo, "other"), "main");
+
+    let wt = || git::list_worktrees(&repo).unwrap().into_iter().find(|w| w.branch.as_deref() == Some("feat")).unwrap();
+    let s = git::full_status(&repo, &wt()).unwrap();
+    assert_eq!((s.base.as_deref(), s.base_ahead, s.base_behind), (Some("dev"), 0, 0));
+
+    sh(&repo, "git checkout -q dev && echo 2 > b.txt && git add b.txt && git commit -qm d1 && git checkout -q main");
+    sh(&dir, "git config user.email t@t && git config user.name t && echo 3 > c.txt && git add c.txt && git commit -qm f1");
+    let s = git::full_status(&repo, &wt()).unwrap();
+    assert_eq!((s.base_ahead, s.base_behind), (1, 1));
+
+    // the main worktree has no base
+    let main = git::list_worktrees(&repo).unwrap().remove(0);
+    assert_eq!(git::full_status(&repo, &main).unwrap().base, None);
+
+    // deleting the branch drops the recorded base
+    git::remove_worktree(&repo, &dir, true).unwrap();
+    git::delete_branch(&repo, "feat", true).unwrap();
+    sh(&repo, "git branch feat");
+    assert_eq!(git::base_of(&repo, "feat"), "main");
+}
+
+#[test]
+fn hook_state_is_recorded_on_the_pane() {
+    if !treex::tmux::installed() {
+        return;
+    }
+    let (_tmp, repo) = temp_repo();
+    let t = Tmux::new(format!("treex-test-hook-{}", std::process::id()));
+    let tui = t
+        .run(&["new-session", "-d", "-s", "h", "-x", "200", "-y", "50", "-P", "-F", "#{pane_id}", "sleep 600"])
+        .unwrap();
+    t.set_pane_option(&tui, "@treex_kind", "tui").unwrap();
+    let ws = Workspace { tmux: t.clone(), session: "h".into(), tui_pane: tui, sidebar_width: 30, claude_cmd: "sleep 600".into() };
+    let result = std::panic::catch_unwind(|| {
+        let id = ws.ensure_pane(&repo, "main", Kind::Claude).unwrap();
+        assert_eq!(ws.find_pane(&repo, Kind::Claude).unwrap().unwrap().state, None);
+
+        // what `treex --hook waiting` runs inside the pane, through $TMUX's socket path
+        let sock = t.run(&["display-message", "-p", "#{socket_path}"]).unwrap();
+        let exe = env!("CARGO_BIN_EXE_treex");
+        let tmux_env = format!("{sock},1,0");
+        let ok = Command::new(exe)
+            .args(["--hook", "waiting"])
+            .env("TMUX", &tmux_env)
+            .env("TMUX_PANE", &id)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let p = ws.find_pane(&repo, Kind::Claude).unwrap().unwrap();
+        assert_eq!(p.state, Some(treex::hooks::ClaudeState::Waiting));
+        assert!(p.state_at.unwrap() > 1_600_000_000);
+
+        // unknown state or no pane: silently ignored
+        assert!(Command::new(exe).args(["--hook", "bogus"]).env("TMUX_PANE", &id).stdin(std::process::Stdio::null()).status().unwrap().success());
+        assert!(Command::new(exe).args(["--hook", "done"]).env_remove("TMUX_PANE").stdin(std::process::Stdio::null()).status().unwrap().success());
+
+        // restarting clears the old state
+        ws.restart(&repo, "main", Kind::Claude).unwrap();
+        assert_eq!(ws.find_pane(&repo, Kind::Claude).unwrap().unwrap().state, None);
     });
     let _ = t.run(&["kill-server"]);
     result.unwrap();

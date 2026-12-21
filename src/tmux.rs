@@ -1,3 +1,5 @@
+use crate::hooks::ClaudeState;
+use crate::tr;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,9 +45,13 @@ pub struct Pane {
     pub kind: Option<Kind>,
     pub wt_path: Option<PathBuf>,
     pub wt_name: String,
+    /// Reported by the claude hooks (see `hooks`).
+    pub state: Option<ClaudeState>,
+    pub state_at: Option<u64>,
 }
 
-const PANE_FMT: &str = "#{pane_id}\t#{window_id}\t#{@treex_kind}\t#{@treex_path}\t#{@treex_wt}";
+const PANE_FMT: &str =
+    "#{pane_id}\t#{window_id}\t#{@treex_kind}\t#{@treex_path}\t#{@treex_wt}\t#{@treex_state}\t#{@treex_state_at}";
 
 pub fn parse_panes(text: &str) -> Vec<Pane> {
     text.lines()
@@ -57,7 +63,9 @@ pub fn parse_panes(text: &str) -> Vec<Pane> {
             let kind = it.next().and_then(Kind::parse);
             let wt_path = it.next().filter(|s| !s.is_empty()).map(PathBuf::from);
             let wt_name = it.next().unwrap_or("").to_string();
-            Pane { id, window, kind, wt_path, wt_name }
+            let state = it.next().and_then(ClaudeState::parse);
+            let state_at = it.next().and_then(|s| s.parse().ok());
+            Pane { id, window, kind, wt_path, wt_name, state, state_at }
         })
         .collect()
 }
@@ -78,24 +86,34 @@ pub fn installed() -> bool {
 /// Thin wrapper over the tmux CLI, always on a dedicated socket.
 #[derive(Debug, Clone)]
 pub struct Tmux {
+    /// Socket name (`tmux -L`).
     pub socket: String,
+    /// Full socket path (`tmux -S`), takes precedence over `socket`.
+    pub socket_path: Option<String>,
 }
 
 impl Default for Tmux {
     /// Socket `treex`, or `$TREEX_SOCKET` when set.
     fn default() -> Self {
-        Self { socket: std::env::var("TREEX_SOCKET").unwrap_or_else(|_| SOCKET.into()) }
+        Self::new(std::env::var("TREEX_SOCKET").unwrap_or_else(|_| SOCKET.into()))
     }
 }
 
 impl Tmux {
     pub fn new(socket: impl Into<String>) -> Self {
-        Self { socket: socket.into() }
+        Self { socket: socket.into(), socket_path: None }
+    }
+
+    pub fn with_socket_path(path: impl Into<String>) -> Self {
+        Self { socket: String::new(), socket_path: Some(path.into()) }
     }
 
     pub fn command(&self) -> Command {
         let mut c = Command::new("tmux");
-        c.arg("-L").arg(&self.socket);
+        match &self.socket_path {
+            Some(p) => c.arg("-S").arg(p),
+            None => c.arg("-L").arg(&self.socket),
+        };
         c
     }
 
@@ -104,7 +122,7 @@ impl Tmux {
             .command()
             .args(args)
             .output()
-            .context("falha ao executar tmux")?;
+            .context(tr!("failed to run tmux", "falha ao executar tmux"))?;
         if !out.status.success() {
             bail!(
                 "tmux {}: {}",
@@ -133,7 +151,7 @@ impl Tmux {
         parse_panes(&self.run(&["display-message", "-p", "-t", pane, PANE_FMT])?)
             .into_iter()
             .next()
-            .context("pane não encontrado")
+            .context(tr!("pane not found", "pane não encontrado"))
     }
 
     pub fn session_of(&self, pane: &str) -> Result<String> {
@@ -210,13 +228,16 @@ mod tests {
 
     #[test]
     fn parses_panes() {
-        let p = parse_panes("%1\t@1\ttui\t\t\n%5\t@3\tclaude\t/r-wt/a\tfeat-a\n%7\t@4\t\t\t\n");
+        let p = parse_panes("%1\t@1\ttui\t\t\t\t\n%5\t@3\tclaude\t/r-wt/a\tfeat-a\twaiting\t1700000000\n%7\t@4\t\t\t\n");
         assert_eq!(p.len(), 3);
         assert_eq!(p[0].kind, Some(Kind::Tui));
         assert_eq!(p[0].wt_path, None);
         assert_eq!(p[1].kind, Some(Kind::Claude));
         assert_eq!(p[1].wt_path.as_deref(), Some(Path::new("/r-wt/a")));
         assert_eq!(p[1].wt_name, "feat-a");
+        assert_eq!(p[1].state, Some(ClaudeState::Waiting));
+        assert_eq!(p[1].state_at, Some(1_700_000_000));
+        assert_eq!((p[0].state, p[0].state_at), (None, None));
         assert_eq!(p[2].kind, None);
     }
 

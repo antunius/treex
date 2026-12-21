@@ -24,7 +24,7 @@ impl Workspace {
             .into_iter()
             .find(|p| p.kind == Some(Kind::Tui))
             .map(|p| p.id)
-            .context("pane da lista (tui) não encontrado na sessão")?;
+            .context(crate::tr!("list pane (tui) not found in the session", "pane da lista (tui) não encontrado na sessão"))?;
         Ok(Self { tmux, session, tui_pane, sidebar_width, claude_cmd })
     }
 
@@ -74,6 +74,9 @@ impl Workspace {
     pub fn restart(&self, path: &Path, name: &str, kind: Kind) -> Result<String> {
         match self.find_pane(path, kind)? {
             Some(p) => {
+                // The old state belongs to the process being killed.
+                let _ = self.tmux.run(&["set-option", "-p", "-u", "-t", &p.id, "@treex_state"]);
+                let _ = self.tmux.run(&["set-option", "-p", "-u", "-t", &p.id, "@treex_state_at"]);
                 self.tmux.respawn_pane(&p.id, path, self.command_for(kind).as_deref())?;
                 Ok(p.id)
             }
