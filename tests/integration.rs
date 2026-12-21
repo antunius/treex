@@ -101,26 +101,26 @@ fn slot_swaps_panes_and_keeps_them_alive() {
     let result = std::panic::catch_unwind(|| {
         assert!(ws.slot().unwrap().is_none());
 
-        ws.show(&wt_a, "main", Kind::Claude).unwrap();
+        ws.show(&wt_a, "main", Kind::Claude(1)).unwrap();
         let s = ws.slot().unwrap().unwrap();
         assert_eq!(s.wt_path.as_deref(), Some(wt_a.as_path()));
-        assert_eq!(s.kind, Some(Kind::Claude));
+        assert_eq!(s.kind, Some(Kind::Claude(1)));
         let a_claude = s.id.clone();
 
-        ws.show(&wt_b, "b", Kind::Claude).unwrap();
+        ws.show(&wt_b, "b", Kind::Claude(1)).unwrap();
         let s = ws.slot().unwrap().unwrap();
         assert_eq!(s.wt_path.as_deref(), Some(wt_b.as_path()));
         // A's pane still alive, just not in the slot
-        assert_eq!(ws.find_pane(&wt_a, Kind::Claude).unwrap().unwrap().id, a_claude);
+        assert_eq!(ws.find_pane(&wt_a, Kind::Claude(1)).unwrap().unwrap().id, a_claude);
 
         // toggle -> shell of b, toggle again -> claude of b
         ws.toggle_shell().unwrap();
         assert_eq!(ws.slot().unwrap().unwrap().kind, Some(Kind::Shell));
         ws.toggle_shell().unwrap();
-        assert_eq!(ws.slot().unwrap().unwrap().kind, Some(Kind::Claude));
+        assert_eq!(ws.slot().unwrap().unwrap().kind, Some(Kind::Claude(1)));
 
         // showing an already-running pane reuses it
-        ws.show(&wt_a, "main", Kind::Claude).unwrap();
+        ws.show(&wt_a, "main", Kind::Claude(1)).unwrap();
         assert_eq!(ws.slot().unwrap().unwrap().id, a_claude);
 
         // sidebar width enforced
@@ -132,9 +132,9 @@ fn slot_swaps_panes_and_keeps_them_alive() {
         assert_eq!(ws2.tui_pane, tui);
 
         ws.kill_worktree(&wt_b).unwrap();
-        assert!(ws.find_pane(&wt_b, Kind::Claude).unwrap().is_none());
+        assert!(ws.find_pane(&wt_b, Kind::Claude(1)).unwrap().is_none());
         assert!(ws.find_pane(&wt_b, Kind::Shell).unwrap().is_none());
-        assert!(ws.find_pane(&wt_a, Kind::Claude).unwrap().is_some());
+        assert!(ws.find_pane(&wt_a, Kind::Claude(1)).unwrap().is_some());
     });
     let _ = t.run(&["kill-server"]);
     result.unwrap();
@@ -201,16 +201,82 @@ fn restart_keeps_pane_id_and_replaces_process() {
     t.set_pane_option(&tui, "@treex_kind", "tui").unwrap();
     let ws = Workspace { tmux: t.clone(), session: "r".into(), tui_pane: tui, sidebar_width: 30, claude_cmd: "sleep 600".into() };
     let result = std::panic::catch_unwind(|| {
-        ws.show(&repo, "main", Kind::Claude).unwrap();
+        ws.show(&repo, "main", Kind::Claude(1)).unwrap();
         let id = ws.slot().unwrap().unwrap().id;
         let pid = |id: &str| t.run(&["display-message", "-p", "-t", id, "#{pane_pid}"]).unwrap();
         let pid_before = pid(&id);
-        let id2 = ws.restart(&repo, "main", Kind::Claude).unwrap();
+        let id2 = ws.restart(&repo, "main", Kind::Claude(1)).unwrap();
         assert_eq!(id2, id);
         assert_ne!(pid(&id), pid_before);
         // still tagged and still in the slot
         let s = ws.slot().unwrap().unwrap();
-        assert_eq!((s.id, s.kind), (id, Some(Kind::Claude)));
+        assert_eq!((s.id, s.kind), (id, Some(Kind::Claude(1))));
+    });
+    let _ = t.run(&["kill-server"]);
+    result.unwrap();
+}
+
+#[test]
+fn parallel_agents_in_one_worktree() {
+    if !treex::tmux::installed() {
+        return;
+    }
+    let (_tmp, repo) = temp_repo();
+    let t = Tmux::new(format!("treex-test-agents-{}", std::process::id()));
+    let tui = t
+        .run(&["new-session", "-d", "-s", "a", "-x", "200", "-y", "50", "-P", "-F", "#{pane_id}", "sleep 600"])
+        .unwrap();
+    t.set_pane_option(&tui, "@treex_kind", "tui").unwrap();
+    let ws = Workspace { tmux: t.clone(), session: "a".into(), tui_pane: tui, sidebar_width: 30, claude_cmd: "sleep 600".into() };
+    let result = std::panic::catch_unwind(|| {
+        ws.show(&repo, "main", Kind::Claude(1)).unwrap();
+        assert_eq!(ws.new_agent(&repo, "main").unwrap(), Kind::Claude(2));
+        assert_eq!(ws.new_agent(&repo, "main").unwrap(), Kind::Claude(3));
+        let kinds = |ws: &Workspace| ws.agents(&repo).unwrap().iter().map(|p| p.kind.unwrap()).collect::<Vec<_>>();
+        assert_eq!(kinds(&ws), vec![Kind::Claude(1), Kind::Claude(2), Kind::Claude(3)]);
+        assert!(ws.agents(&repo).unwrap().iter().all(|p| p.running()));
+
+        // new agents start in the background; showing one swaps it in
+        assert_eq!(ws.slot().unwrap().unwrap().kind, Some(Kind::Claude(1)));
+        ws.show(&repo, "main", Kind::Claude(3)).unwrap();
+        assert_eq!(ws.slot().unwrap().unwrap().kind, Some(Kind::Claude(3)));
+
+        // closing one never reuses its number while a higher one lives
+        ws.close(&repo, Kind::Claude(2)).unwrap();
+        assert_eq!(kinds(&ws), vec![Kind::Claude(1), Kind::Claude(3)]);
+        assert_eq!(ws.next_agent(&repo).unwrap(), Kind::Claude(4));
+    });
+    let _ = t.run(&["kill-server"]);
+    result.unwrap();
+}
+
+#[test]
+fn agent_is_marked_when_claude_exits_and_unmarked_on_restart() {
+    if !treex::tmux::installed() {
+        return;
+    }
+    let (_tmp, repo) = temp_repo();
+    let t = Tmux::new(format!("treex-test-exit-{}", std::process::id()));
+    let tui = t
+        .run(&["new-session", "-d", "-s", "e", "-x", "200", "-y", "50", "-P", "-F", "#{pane_id}", "sleep 600"])
+        .unwrap();
+    t.set_pane_option(&tui, "@treex_kind", "tui").unwrap();
+    // `true` stands in for a claude that quits right away; the pane falls back to a shell
+    let ws = Workspace { tmux: t.clone(), session: "e".into(), tui_pane: tui, sidebar_width: 30, claude_cmd: "true".into() };
+    let result = std::panic::catch_unwind(|| {
+        ws.show(&repo, "main", Kind::Claude(1)).unwrap();
+        let exited = || ws.find_pane(&repo, Kind::Claude(1)).unwrap().unwrap().exited;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !exited() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(exited(), "the wrapper never set @treex_exited");
+
+        let ws = Workspace { claude_cmd: "sleep 600".into(), ..ws.clone() };
+        ws.restart(&repo, "main", Kind::Claude(1)).unwrap();
+        let p = ws.find_pane(&repo, Kind::Claude(1)).unwrap().unwrap();
+        assert!(!p.exited);
+        assert!(p.running());
     });
     let _ = t.run(&["kill-server"]);
     result.unwrap();
@@ -260,33 +326,35 @@ fn hook_state_is_recorded_on_the_pane() {
     t.set_pane_option(&tui, "@treex_kind", "tui").unwrap();
     let ws = Workspace { tmux: t.clone(), session: "h".into(), tui_pane: tui, sidebar_width: 30, claude_cmd: "sleep 600".into() };
     let result = std::panic::catch_unwind(|| {
-        let id = ws.ensure_pane(&repo, "main", Kind::Claude).unwrap();
-        assert_eq!(ws.find_pane(&repo, Kind::Claude).unwrap().unwrap().state, None);
+        let agent = treex::tmux::MAIN_AGENT;
+        let id = ws.ensure_pane(&repo, "main", agent).unwrap();
+        assert_eq!(ws.find_pane(&repo, agent).unwrap().unwrap().state, None);
 
-        // what `treex --hook waiting` runs inside the pane, through $TMUX's socket path
+        // what `treex --hook waiting` does inside the pane, reaching tmux through $TMUX
         let sock = t.run(&["display-message", "-p", "#{socket_path}"]).unwrap();
         let exe = env!("CARGO_BIN_EXE_treex");
-        let tmux_env = format!("{sock},1,0");
-        let ok = Command::new(exe)
-            .args(["--hook", "waiting"])
-            .env("TMUX", &tmux_env)
-            .env("TMUX_PANE", &id)
-            .stdin(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
-        let p = ws.find_pane(&repo, Kind::Claude).unwrap().unwrap();
+        let hook = |state: &str, pane: Option<&str>| {
+            let mut c = Command::new(exe);
+            c.args(["--hook", state]).env("TMUX", format!("{sock},1,0")).stdin(std::process::Stdio::null());
+            match pane {
+                Some(p) => c.env("TMUX_PANE", p),
+                None => c.env_remove("TMUX_PANE"),
+            };
+            c.status().unwrap().success()
+        };
+        assert!(hook("waiting", Some(&id)));
+        let p = ws.find_pane(&repo, agent).unwrap().unwrap();
         assert_eq!(p.state, Some(treex::hooks::ClaudeState::Waiting));
         assert!(p.state_at.unwrap() > 1_600_000_000);
 
-        // unknown state or no pane: silently ignored
-        assert!(Command::new(exe).args(["--hook", "bogus"]).env("TMUX_PANE", &id).stdin(std::process::Stdio::null()).status().unwrap().success());
-        assert!(Command::new(exe).args(["--hook", "done"]).env_remove("TMUX_PANE").stdin(std::process::Stdio::null()).status().unwrap().success());
+        // unknown state or no pane: silently ignored, never an error for claude
+        assert!(hook("bogus", Some(&id)));
+        assert!(hook("done", None));
+        assert_eq!(ws.find_pane(&repo, agent).unwrap().unwrap().state, Some(treex::hooks::ClaudeState::Waiting));
 
         // restarting clears the old state
-        ws.restart(&repo, "main", Kind::Claude).unwrap();
-        assert_eq!(ws.find_pane(&repo, Kind::Claude).unwrap().unwrap().state, None);
+        ws.restart(&repo, "main", agent).unwrap();
+        assert_eq!(ws.find_pane(&repo, agent).unwrap().unwrap().state, None);
     });
     let _ = t.run(&["kill-server"]);
     result.unwrap();

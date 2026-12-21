@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
-use crate::i18n::Lang;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use crate::tr;
 
-const DEFAULT_CONFIG_EN: &str = r#"# treex config
-# Interface language: en | pt
-language = "en"
+pub const DEFAULT_CONFIG: &str = r#"# treex config
+
+# UI language: "en" | "pt-BR" (the TREEX_LANG env var overrides it)
+lang = "en"
 
 # IDE opened by the `o` key: intellij | vscode | cursor | custom command with {path}
 ide = "intellij"
@@ -27,65 +28,10 @@ copy_files = [".env"]
 sidebar_width = 30
 "#;
 
-const DEFAULT_CONFIG_PT: &str = r#"# treex config
-# Idioma da interface: en | pt
-language = "pt"
-
-# IDE usada pela tecla `o`: intellij | vscode | cursor | comando custom com {path}
-ide = "intellij"
-
-# Comando rodado no pane "claude" de cada worktree
-claude_cmd = "claude"
-
-# Hooks no claude (via --settings) para mostrar na lista se ele está trabalhando,
-# esperando você ou terminou. Não altera o seu ~/.claude.
-claude_hooks = true
-
-# Onde criar novas worktrees. Vazio = <pai-do-repo>/<repo>-wt/<branch>
-worktrees_dir = ""
-
-# Arquivos copiados do repo principal para cada nova worktree (se existirem)
-copy_files = [".env"]
-
-# Largura (colunas) da lista de worktrees à esquerda
-sidebar_width = 30
-"#;
-
-/// The config file written on first run, commented in `lang`.
-pub fn default_config(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => DEFAULT_CONFIG_EN,
-        Lang::Pt => DEFAULT_CONFIG_PT,
-    }
-}
-
-/// `text` with its `language = ...` line set to `lang` (added at the top if missing).
-pub fn with_language(text: &str, lang: Lang) -> String {
-    let line = format!("language = \"{}\"", lang.code());
-    let mut found = false;
-    let mut out: Vec<String> = text
-        .lines()
-        .map(|l| {
-            if !found && l.trim_start().starts_with("language") && l.contains('=') {
-                found = true;
-                line.clone()
-            } else {
-                l.to_string()
-            }
-        })
-        .collect();
-    if !found {
-        out.insert(0, line);
-    }
-    let mut s = out.join("\n");
-    s.push('\n');
-    s
-}
-
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
-    pub language: Lang,
+    pub lang: String,
     pub ide: String,
     pub claude_cmd: String,
     pub claude_hooks: bool,
@@ -97,7 +43,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            language: Lang::En,
+            lang: "en".into(),
             ide: "intellij".into(),
             claude_cmd: "claude".into(),
             claude_hooks: true,
@@ -126,7 +72,7 @@ pub fn config_path() -> PathBuf {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text).context(crate::tr!("invalid config.toml", "config.toml inválido"))
+        toml::from_str(text).with_context(|| tr!("invalid config.toml"))
     }
 
     /// Load `~/.config/treex/config.toml`, writing the default file on first run.
@@ -137,20 +83,20 @@ impl Config {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(&path, default_config(Lang::En))?;
+            std::fs::write(&path, DEFAULT_CONFIG)?;
         }
         let text = std::fs::read_to_string(&path)
-            .with_context(|| crate::trf!("reading {}", "lendo {}", path.display()))?;
+            .with_context(|| tr!("reading {}", path.display()))?;
         Self::parse(&text)
     }
 
-    /// Store `lang` in config.toml: a new file commented in that language, or the
-    /// `language` line of the existing one (the rest is kept).
-    pub fn save_language(lang: Lang) -> Result<()> {
+    /// Store the UI language in config.toml: the default file with that language when
+    /// there is none yet, else only its `lang` line changes.
+    pub fn save_lang(code: &str) -> Result<()> {
         let path = config_path();
         let text = match std::fs::read_to_string(&path) {
-            Ok(t) => with_language(&t, lang),
-            Err(_) => default_config(lang).to_string(),
+            Ok(t) => with_lang(&t, code),
+            Err(_) => with_lang(DEFAULT_CONFIG, code),
         };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -173,6 +119,33 @@ impl Config {
     }
 }
 
+/// `text` with its `lang = ...` line set to `code` (added at the top if missing).
+pub fn with_lang(text: &str, code: &str) -> String {
+    let line = format!("lang = \"{code}\"");
+    let is_lang = |l: &str| {
+        let l = l.trim_start();
+        l.strip_prefix("lang").is_some_and(|r| r.trim_start().starts_with('='))
+    };
+    let mut found = false;
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            if !found && is_lang(l) {
+                found = true;
+                line.clone()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        out.insert(0, line);
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
 fn expand_tilde(p: &str) -> PathBuf {
     if let Some(rest) = p.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
@@ -187,25 +160,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_files_match_default_struct() {
-        assert_eq!(Config::parse(default_config(Lang::En)).unwrap(), Config::default());
-        let pt = Config::parse(default_config(Lang::Pt)).unwrap();
-        assert_eq!(pt, Config { language: Lang::Pt, ..Config::default() });
+    fn rewrites_lang_line() {
+        let pt = with_lang(DEFAULT_CONFIG, "pt-BR");
+        assert_eq!(Config::parse(&pt).unwrap().lang, "pt-BR");
+        assert_eq!(pt.matches("\nlang =").count(), 1);
+        assert_eq!(Config::parse(&pt).unwrap(), Config { lang: "pt-BR".into(), ..Config::default() });
+        assert_eq!(with_lang("ide = \"vscode\"\n", "en"), "lang = \"en\"\nide = \"vscode\"\n");
+        // `language = ...` is another key, left alone
+        assert_eq!(with_lang("language = 1\n", "en"), "lang = \"en\"\nlanguage = 1\n");
     }
 
     #[test]
-    fn rewrites_language_line() {
-        let pt = with_language(default_config(Lang::En), Lang::Pt);
-        assert_eq!(Config::parse(&pt).unwrap().language, Lang::Pt);
-        assert_eq!(pt.matches("language =").count(), 1);
-        let added = with_language("ide = \"vscode\"\n", Lang::Pt);
-        assert_eq!(added, "language = \"pt\"\nide = \"vscode\"\n");
+    fn default_file_matches_default_struct() {
+        assert_eq!(Config::parse(DEFAULT_CONFIG).unwrap(), Config::default());
     }
 
     #[test]
     fn partial_config_uses_defaults() {
         let c = Config::parse("ide = \"cursor\"").unwrap();
         assert_eq!(c.ide, "cursor");
+        assert_eq!(c.lang, "en");
         assert_eq!(c.claude_cmd, "claude");
         assert_eq!(c.sidebar_width, 30);
     }

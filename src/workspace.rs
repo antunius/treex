@@ -3,6 +3,7 @@
 //! are swapped into the slot, so their processes keep running while not shown.
 
 use crate::tmux::{Kind, Pane, Tmux};
+use crate::tr;
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -24,7 +25,7 @@ impl Workspace {
             .into_iter()
             .find(|p| p.kind == Some(Kind::Tui))
             .map(|p| p.id)
-            .context(crate::tr!("list pane (tui) not found in the session", "pane da lista (tui) não encontrado na sessão"))?;
+            .with_context(|| tr!("list (tui) pane not found in the session"))?;
         Ok(Self { tmux, session, tui_pane, sidebar_width, claude_cmd })
     }
 
@@ -50,10 +51,46 @@ impl Workspace {
 
     fn command_for(&self, kind: Kind) -> Option<String> {
         match kind {
-            // When claude exits, keep a login shell in the pane instead of closing it.
-            Kind::Claude => Some(format!("{}; exec \"${{SHELL:-/bin/zsh}}\" -l", self.claude_cmd)),
+            // When claude exits, mark the pane (so the list can tell it stopped) and keep a
+            // login shell in it instead of closing it.
+            Kind::Claude(_) => Some(format!(
+                "{}; tmux set-option -p -t \"$TMUX_PANE\" @treex_exited 1 2>/dev/null; exec \"${{SHELL:-/bin/zsh}}\" -l",
+                self.claude_cmd
+            )),
             _ => None,
         }
+    }
+
+    /// The claude agents of a worktree, by number.
+    pub fn agents(&self, path: &Path) -> Result<Vec<Pane>> {
+        let mut v: Vec<Pane> = self
+            .panes()?
+            .into_iter()
+            .filter(|p| p.wt_path.as_deref() == Some(path) && matches!(p.kind, Some(Kind::Claude(_))))
+            .collect();
+        v.sort_by_key(|p| p.kind.and_then(Kind::agent));
+        Ok(v)
+    }
+
+    /// The number a new agent in `path` would get: one past the highest in use.
+    pub fn next_agent(&self, path: &Path) -> Result<Kind> {
+        let max = self.agents(path)?.iter().filter_map(|p| p.kind?.agent()).max().unwrap_or(0);
+        Ok(Kind::Claude(max + 1))
+    }
+
+    /// Start one more claude agent in `path`, in the background. Returns its kind.
+    pub fn new_agent(&self, path: &Path, name: &str) -> Result<Kind> {
+        let kind = self.next_agent(path)?;
+        self.ensure_pane(path, name, kind)?;
+        Ok(kind)
+    }
+
+    /// Kill one pane of a worktree (e.g. an agent).
+    pub fn close(&self, path: &Path, kind: Kind) -> Result<()> {
+        if let Some(p) = self.find_pane(path, kind)? {
+            self.tmux.kill_pane(&p.id)?;
+        }
+        Ok(())
     }
 
     /// Return the pane for (worktree, kind), starting it in the background if needed.
@@ -66,6 +103,10 @@ impl Workspace {
         self.tmux.set_pane_option(&id, "@treex_kind", kind.as_str())?;
         self.tmux.set_pane_option(&id, "@treex_path", &path.to_string_lossy())?;
         self.tmux.set_pane_option(&id, "@treex_wt", name)?;
+        // agent 1 carries no tag, so sessions from before agents existed keep working
+        if let Some(n) = kind.agent().filter(|n| *n > 1) {
+            self.tmux.set_pane_option(&id, "@treex_agent", &n.to_string())?;
+        }
         Ok(id)
     }
 
@@ -74,10 +115,11 @@ impl Workspace {
     pub fn restart(&self, path: &Path, name: &str, kind: Kind) -> Result<String> {
         match self.find_pane(path, kind)? {
             Some(p) => {
-                // The old state belongs to the process being killed.
-                let _ = self.tmux.run(&["set-option", "-p", "-u", "-t", &p.id, "@treex_state"]);
-                let _ = self.tmux.run(&["set-option", "-p", "-u", "-t", &p.id, "@treex_state_at"]);
                 self.tmux.respawn_pane(&p.id, path, self.command_for(kind).as_deref())?;
+                let _ = self.tmux.unset_pane_option(&p.id, "@treex_exited");
+                // the old hook state belongs to the process that was killed
+                let _ = self.tmux.unset_pane_option(&p.id, "@treex_state");
+                let _ = self.tmux.unset_pane_option(&p.id, "@treex_state_at");
                 Ok(p.id)
             }
             None => self.ensure_pane(path, name, kind),
@@ -95,7 +137,7 @@ impl Workspace {
         let _ = self.tmux.resize_width(&self.tui_pane, self.sidebar_width);
         let _ = self
             .tmux
-            .set_session_option(&self.session, "@treex_current", &format!("{name} · {}", kind.as_str()));
+            .set_session_option(&self.session, "@treex_current", &format!("{name} · {}", kind.label()));
         Ok(())
     }
 

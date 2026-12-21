@@ -1,7 +1,7 @@
-use crate::{tr, trf};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use crate::tr;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Worktree {
@@ -47,7 +47,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         // Never hang waiting for credentials (pull/fetch run without a terminal).
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .context(tr!("failed to run git", "falha ao executar git"))?;
+        .with_context(|| tr!("failed to run git"))?;
     if !out.status.success() {
         // Only git's own message (without the long paths of the command line).
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -123,12 +123,12 @@ pub fn parse_left_right(text: &str) -> Option<(u32, u32)> {
 /// Main worktree root for any path inside a repo (or inside one of its worktrees).
 pub fn repo_root(path: &Path) -> Result<PathBuf> {
     git(path, &["rev-parse", "--git-dir"])
-        .with_context(|| trf!("{} is not a git repository", "{} não é um repositório git", path.display()))?;
+        .with_context(|| tr!("{} is not a git repository", path.display()))?;
     let list = list_worktrees(path)?;
     list.into_iter()
         .next()
         .map(|w| w.path)
-        .context(tr!("no worktree found", "nenhuma worktree encontrada"))
+        .with_context(|| tr!("no worktree found"))
 }
 
 pub fn list_worktrees(root: &Path) -> Result<Vec<Worktree>> {
@@ -172,7 +172,7 @@ pub fn base_of(root: &Path, branch: &str) -> String {
 /// (ahead, behind) of HEAD relative to `base`.
 pub fn base_counts(path: &Path, base: &str) -> Result<(u32, u32)> {
     let out = git(path, &["rev-list", "--left-right", "--count", &format!("{base}...HEAD")])?;
-    let (behind, ahead) = parse_left_right(&out).context(tr!("unexpected rev-list output", "saída inesperada do rev-list"))?;
+    let (behind, ahead) = parse_left_right(&out).with_context(|| tr!("unexpected rev-list output"))?;
     Ok((ahead, behind))
 }
 
@@ -211,7 +211,7 @@ pub fn pull(path: &Path, branch: Option<&str>) -> Result<String> {
     let out = if has_upstream(path) {
         git(path, &["pull", "--ff-only"])?
     } else {
-        let Some(b) = branch else { bail!(tr!("worktree on a detached HEAD: no branch to pull", "worktree em detached HEAD: sem branch para dar pull")) };
+        let Some(b) = branch else { bail!("{}", tr!("detached HEAD worktree: no branch to pull")) };
         git(path, &["pull", "--ff-only", "origin", b])?
     };
     Ok(summary(&out))
@@ -235,8 +235,7 @@ pub fn valid_branch_name(root: &Path, branch: &str) -> bool {
     !branch.trim().is_empty() && git(root, &["check-ref-format", "--branch", branch]).is_ok()
 }
 
-/// Create a worktree at `dir`. Checks out `branch` if it exists, otherwise creates it from `base`
-/// (and records `base` for the ahead/behind counts).
+/// Create a worktree at `dir`. Checks out `branch` if it exists, otherwise creates it from `base`.
 pub fn add_worktree(root: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
@@ -246,6 +245,7 @@ pub fn add_worktree(root: &Path, dir: &Path, branch: &str, base: &str) -> Result
         git(root, &["worktree", "add", &dir_s, branch])?;
     } else {
         git(root, &["worktree", "add", "-b", branch, &dir_s, base])?;
+        // remembered for the ahead/behind counts against the base
         if base != "HEAD" {
             let _ = set_base(root, branch, base);
         }

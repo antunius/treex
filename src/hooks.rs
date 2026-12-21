@@ -45,13 +45,13 @@ impl ClaudeState {
     }
 
     /// Text for the details panel.
-    pub fn describe(self) -> &'static str {
+    pub fn describe(self) -> String {
         match self {
-            ClaudeState::Idle => tr!("open, no task", "aberto, sem tarefa"),
-            ClaudeState::Working => tr!("working", "trabalhando"),
-            ClaudeState::Waiting => tr!("waiting for you", "esperando você"),
-            ClaudeState::Done => tr!("done, your turn", "terminou, sua vez"),
-            ClaudeState::Exited => tr!("exited", "encerrado"),
+            ClaudeState::Idle => tr!("open, no task"),
+            ClaudeState::Working => tr!("working"),
+            ClaudeState::Waiting => tr!("waiting for you"),
+            ClaudeState::Done => tr!("done, your turn"),
+            ClaudeState::Exited => tr!("exited"),
         }
     }
 }
