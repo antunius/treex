@@ -12,19 +12,19 @@ terminal
 Developers who already use Claude Code. They know `claude`, but may not know git worktrees or tmux well. They typically keep 2 to 4 agents open at once in a repository.
 
 ## Product Purpose
-treex runs one claude per git worktree and lets the user move between them. The list of worktrees is on the left and a real terminal is on the right. Every agent keeps running in the background.
+treex runs one or more claude agents per git worktree and lets the user move between them. The list of worktrees is on the left and a real terminal is on the right. Every agent keeps running in the background.
 
 ## Positioning
-Real, persistent claude terminals, one per worktree. Switching only moves a pane; no process restarts, and detaching keeps everything alive.
+Real, persistent claude terminals, one or more per worktree. Switching only moves a pane; no process restarts, and detaching keeps everything alive.
 
 ## Operating Context
 - Runs on its own tmux server (`tmux -L treex`), one session per repository.
 - Used alongside an IDE, which it can open per worktree.
 
 ## Capabilities and Constraints
-- Creates, opens, pulls, fetches and deletes worktrees; toggles claude and shell; restarts claude.
+- Creates, opens, pulls, fetches and deletes worktrees; toggles claude and shell; starts, restarts and closes agents.
 - Shows who waits for the user, why (permission, question, error, finished), since when and a line of claude's text. A bell and the status bar announce it; `Ctrl-]` jumps there. List order never changes.
-- Agent state comes from Claude Code hooks passed with `--settings`. It is only available when `claude_cmd` runs `claude` directly.
+- Agent state comes from Claude Code hooks passed with `--settings`. The hooks can be turned off with `claude_hooks = false`.
 - The list is 30 columns wide by default (`sidebar_width`).
 - UI in English (default) and Brazilian Portuguese; every string needs both.
 - Browsing the list never starts an agent.

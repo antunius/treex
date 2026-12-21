@@ -34,6 +34,16 @@ pub fn truncate(s: &str, max: usize) -> String {
     out
 }
 
+/// Compact elapsed time: `12s`, `3m`, `2h`, `4d`.
+pub fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
+}
+
 /// Truncate to `max` chars cutting the middle, so names that share a long prefix stay
 /// distinguishable: `feat/checkout-retry-jitter` -> `feat/check…ry-jitter`.
 pub fn truncate_middle(s: &str, max: usize) -> String {
@@ -50,16 +60,6 @@ pub fn truncate_middle(s: &str, max: usize) -> String {
     out.push('…');
     out.extend(s.chars().skip(n - tail));
     out
-}
-
-/// Coarse elapsed time: `40s`, `4min`, `2h`, `1d`.
-pub fn elapsed(secs: u64) -> String {
-    match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}min", secs / 60),
-        3600..86400 => format!("{}h", secs / 3600),
-        _ => format!("{}d", secs / 86400),
-    }
 }
 
 /// Word-wrap to `width` chars; words longer than a line are split.
@@ -110,6 +110,15 @@ mod tests {
     }
 
     #[test]
+    fn formats_ago() {
+        assert_eq!(ago(5), "5s");
+        assert_eq!(ago(59), "59s");
+        assert_eq!(ago(60), "1m");
+        assert_eq!(ago(7200), "2h");
+        assert_eq!(ago(90000), "1d");
+    }
+
+    #[test]
     fn truncates() {
         assert_eq!(truncate("abc", 5), "abc");
         assert_eq!(truncate("abcdef", 4), "abc…");
@@ -124,11 +133,6 @@ mod tests {
         assert!(a.starts_with("feat/") && a.ends_with("backoff"));
         assert_eq!(truncate_middle("abc", 3), "abc");
         assert_eq!(truncate_middle("abcdef", 0), "");
-    }
-
-    #[test]
-    fn elapsed_uses_the_largest_unit() {
-        assert_eq!([40, 240, 7300, 90000].map(elapsed), ["40s", "4min", "2h", "1d"]);
     }
 
     #[test]

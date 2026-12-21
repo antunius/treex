@@ -1,8 +1,8 @@
-use crate::agent::{Agent, Reason};
-use crate::app::{App, MenuItem, Mode, Row, item_top, menu_items, menu_rows, reason_label, waited};
+use crate::app::{Agent, App, Entry, MenuItem, Mode, Row, item_top, menu_items, menu_rows};
+use crate::hooks::{ClaudeState, now_secs};
 use crate::tmux::Kind;
 use crate::tr;
-use crate::util::{truncate, truncate_middle, wrap};
+use crate::util::{ago, truncate, truncate_middle, wrap};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -22,9 +22,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let width = area.width as usize;
     let bottom = bottom_lines(app, width);
     let msg = message_lines(app, width);
-    let [header, list, msg_area, bottom_area] = Layout::vertical([
+    // the first thing to go on a short screen
+    let details_h = if matches!(app.mode, Mode::Normal) && app.selected().is_some() && area.height >= 18 { 3 } else { 0 };
+    let [header, list, details, msg_area, bottom_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
+        Constraint::Length(details_h),
         Constraint::Length(msg.len() as u16),
         Constraint::Length(bottom.height()),
     ])
@@ -32,87 +35,178 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     draw_header(f, app, header);
     draw_list(f, app, list);
+    if details_h > 0 {
+        draw_details(f, app, details);
+    }
     f.render_widget(Paragraph::new(msg), msg_area);
     bottom.render(f, bottom_area);
 
     app.menu_area = None;
     match app.mode.clone() {
-        Mode::Menu { wt, sel } => draw_menu(f, app, &wt, sel),
+        Mode::Menu { wt, agent, has_agent, sel } => draw_menu(f, app, &wt, agent, has_agent, sel),
         Mode::Help => draw_help(f, app.cfg.jump_key()),
         _ => {}
     }
 }
 
+/// Repo name, worktree count, and how many agents are waiting (`1!`), done but unseen
+/// (`1●`) and working (`1⠹`).
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let total = app.total();
-    let count = if app.filter.is_empty() { format!("  {total} wt") } else { format!("  {}/{total} wt", app.rows.len()) };
-    let waiting = app.count_agents(Agent::is_waiting);
-    let turn = if waiting > 0 { format!("  ◆ {waiting}") } else { String::new() };
-    let room = (area.width as usize).saturating_sub(1 + count.chars().count() + turn.chars().count());
-    f.render_widget(
-        Line::from(vec![
-            Span::styled(format!(" {}", truncate(&app.repo_name, room)), ACCENT.bold()),
-            Span::styled(count, DIM),
-            Span::styled(turn, Style::new().fg(Color::Yellow).bold()),
-        ]),
-        area,
-    );
+    let agents = || app.rows.iter().flat_map(|r| r.agents.iter().map(move |a| (r, a)));
+    let count = |f: fn(ClaudeState) -> bool| agents().filter(|(_, a)| a.live_state().is_some_and(f)).count();
+    let (waiting, working) = (count(ClaudeState::blocked), count(|s| s == ClaudeState::Working));
+    let unseen = agents().filter(|(r, a)| app.unseen(&r.wt.path, a)).count();
+    let total = app.rows.len();
+    let count_wt = if app.filter.is_empty() { format!("  {total} wt") } else { format!("  {}/{total} wt", app.matches()) };
+    // room for every counter: "  9/9 wt" + " 9!" + " 9●" + " 9⠹"
+    let room = (area.width as usize).saturating_sub(10 + count_wt.chars().count());
+    let mut head = vec![
+        Span::styled(format!(" {}", truncate(&app.repo_name, room)), ACCENT.bold()),
+        Span::styled(count_wt, DIM),
+    ];
+    if waiting > 0 {
+        head.push(Span::styled(format!(" {waiting}!"), Style::new().fg(Color::Red).bold()));
+    }
+    if unseen > 0 {
+        head.push(Span::styled(format!(" {unseen}●"), Style::new().fg(Color::Green).bold()));
+    }
+    if working > 0 {
+        head.push(Span::styled(format!(" {working}{}", spinner()), Style::new().fg(Color::Yellow)));
+    }
+    f.render_widget(Paragraph::new(Line::from(head)), area);
 }
 
-/// Glyph, style and label of an agent state. Each state has its own shape, so color is never
-/// the only cue.
-fn agent_look(agent: Agent) -> (&'static str, Style, String) {
-    match agent {
-        Agent::NotStarted => ("○", DIM, String::new()),
-        Agent::Open => ("●", Style::new().fg(Color::Green), tr!("open")),
-        Agent::Working => ("◐", Style::new().fg(Color::Green), tr!("working")),
-        // Finished can wait; the others block the agent, so they weigh more.
-        Agent::Waiting(Reason::Done) => ("◆", Style::new().fg(Color::Yellow), reason_label(agent)),
-        Agent::Waiting(_) => ("◆", Style::new().fg(Color::Yellow).bold(), reason_label(agent)),
-        Agent::Exited => ("×", DIM, tr!("exited")),
+/// Braille spinner frame, advancing every 100ms.
+fn spinner() -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    FRAMES[(ms / 100) as usize % FRAMES.len()]
+}
+
+/// Icon for an agent (None = no agent running).
+fn state_icon(agent: Option<&Agent>, unseen: bool) -> Span<'static> {
+    let Some(a) = agent.filter(|a| a.running) else {
+        return Span::styled("○ ", DIM);
+    };
+    match a.state {
+        Some(ClaudeState::Working) => Span::styled(format!("{} ", spinner()), Style::new().fg(Color::Yellow)),
+        Some(s) if s.blocked() => Span::styled("! ", Style::new().fg(Color::Red).bold()),
+        Some(ClaudeState::Done) if unseen => Span::styled("● ", Style::new().fg(Color::Green).bold()),
+        Some(ClaudeState::Done) | Some(ClaudeState::Idle) => Span::styled("● ", Style::new().fg(Color::Green).dim()),
+        Some(_) => Span::styled("○ ", DIM),
+        // claude started without the hooks (older pane): running, state unknown
+        None => Span::styled("● ", Style::new().fg(Color::Blue).dim()),
     }
 }
 
-fn name_width(is_shown: bool, width: usize) -> usize {
-    // selection bar + glyph + space, plus " ◀" for the worktree in the slot
-    width.saturating_sub(if is_shown { 5 } else { 3 })
+/// Seconds since the agent's state last changed, for the states where it matters.
+fn state_age(agent: &Agent) -> Option<u64> {
+    match agent.live_state()? {
+        ClaudeState::Idle | ClaudeState::Exited => None,
+        _ => agent.state_at.map(|t| now_secs().saturating_sub(t)),
+    }
 }
 
-fn row_lines(row: &Row, shown: Option<&(std::path::PathBuf, Kind)>, selected: bool, with_note: bool, width: usize) -> Vec<Line<'static>> {
-    let is_shown = shown.is_some_and(|(p, _)| p == &row.wt.path);
-    let (glyph, style, label) = agent_look(row.claude);
-    let mut name_style = if is_shown { ACCENT.bold() } else { Style::new() };
+fn age_style(agent: &Agent) -> Style {
+    match agent.live_state() {
+        Some(s) if s.blocked() => Style::new().fg(Color::Red),
+        Some(ClaudeState::Working) => Style::new().fg(Color::Yellow).dim(),
+        _ => DIM,
+    }
+}
+
+/// `text` padded so that `age` lands at the right edge of `room` columns.
+fn with_age(text: String, room: usize, age: &str) -> (String, String) {
+    if age.is_empty() {
+        return (truncate_middle(&text, room), String::new());
+    }
+    let room = room.saturating_sub(age.chars().count() + 1);
+    let text = truncate_middle(&text, room);
+    let pad = room.saturating_sub(text.chars().count()) + 1;
+    (text, " ".repeat(pad))
+}
+
+/// Why the agent needs the user, in a few words. None when it doesn't, or was already seen.
+fn reason(agent: &Agent, unseen: bool) -> Option<String> {
+    agent.live_state().filter(|s| s.blocked() || unseen).map(ClaudeState::describe)
+}
+
+/// What an agent that needs the user said (quoted) or wants to run.
+fn note_line(agent: &Agent, unseen: bool, indent: &str, width: usize) -> Option<Line<'static>> {
+    reason(agent, unseen).filter(|_| !agent.note.is_empty())?;
+    let note = if agent.live_state() == Some(ClaudeState::Waiting) { agent.note.clone() } else { format!("“{}”", agent.note) };
+    // 1 col for the selection bar
+    let room = width.saturating_sub(1 + indent.chars().count());
+    Some(Line::styled(format!("{indent}{}", truncate(&note, room)), DIM))
+}
+
+/// Columns for a worktree's name: selection bar, icon, " ◀" and the age take the rest.
+fn name_room(is_shown: bool, age: &str, width: usize) -> usize {
+    let age = if age.is_empty() { 0 } else { age.chars().count() + 1 };
+    width.saturating_sub(3 + if is_shown { 2 } else { 0 } + age)
+}
+
+fn is_shown(app: &App, row: &Row) -> bool {
+    app.shown.as_ref().is_some_and(|(p, _)| p == &row.wt.path)
+}
+
+fn row_lines(app: &App, row: &Row, selected: bool, width: usize) -> Vec<Line<'static>> {
+    let is_shown = is_shown(app, row);
+    let lead = row.lead_agent();
+    let unseen = app.row_unseen(row);
+    let blocked = lead.and_then(Agent::live_state).is_some_and(ClaudeState::blocked);
+    let mut name_style = Style::new();
+    if is_shown {
+        name_style = ACCENT.bold();
+    } else if unseen || blocked {
+        name_style = name_style.bold();
+    }
     if selected {
         name_style = name_style.patch(SELECTED).bold();
     }
+    let age = lead.and_then(state_age).map(ago).unwrap_or_default();
+    let (name, pad) = with_age(row.wt.name(), width.saturating_sub(if is_shown { 5 } else { 3 }), &age);
     let line1 = Line::from(vec![
-        Span::styled(format!("{glyph} "), style),
-        Span::styled(truncate_middle(&row.wt.name(), name_width(is_shown, width)), name_style),
+        state_icon(lead, unseen),
+        Span::styled(name, name_style),
         Span::styled(if is_shown { " ◀" } else { "" }, ACCENT),
+        Span::raw(pad),
+        Span::styled(age, lead.map(age_style).unwrap_or_default()),
     ]);
 
     // Second line: only what is out of the ordinary. A clean, idle worktree stays quiet.
     let mut parts: Vec<Span> = Vec::new();
+    // with several agents, each reason is on the agent's own row
+    let several = row.agents.len() > 1;
+    if let Some((a, why)) = lead.filter(|_| !several).and_then(|a| Some((a, reason(a, unseen)?))) {
+        let style = if a.live_state() == Some(ClaudeState::Done) { Style::new().fg(Color::Green) } else { DANGER };
+        parts.push(Span::styled(why, style));
+    }
     if row.wt.prunable {
         parts.push(Span::styled(tr!("folder missing"), DANGER));
-    } else if row.claude == Agent::Exited && selected {
-        parts.push(Span::styled(tr!("exited · R restarts"), DIM));
-    } else if !label.is_empty() {
-        let time = if row.claude.is_waiting() { waited(row.since) } else { String::new() };
-        parts.push(Span::styled(if time.is_empty() { label } else { format!("{label} · {time}") }, style));
+    } else if row.agents.first().is_some_and(|a| !a.running) && !several {
+        parts.push(Span::styled(if selected { tr!("exited · R restarts") } else { tr!("exited") }, DIM));
+    }
+    if several {
+        let running = row.agents.iter().filter(|a| a.running).count();
+        parts.push(Span::styled(tr!("{}/{} agents", running, row.agents.len()), Style::new().fg(Color::Green)));
     }
     if let Some(s) = &row.status {
-        let mut git: Vec<Span> = Vec::new();
         if s.changed > 0 {
-            git.push(Span::styled(format!("{}M", s.changed), Style::new().fg(Color::Yellow)));
+            parts.push(Span::styled(format!("{}M", s.changed), Style::new().fg(Color::Yellow)));
         }
-        if s.ahead > 0 {
-            git.push(Span::styled(format!("↑{}", s.ahead), Style::new().fg(Color::Magenta)));
+        if let Some(base) = s.base.as_ref().filter(|_| s.base_ahead > 0 || s.base_behind > 0) {
+            parts.push(Span::styled(
+                format!("{}{}", truncate(base, 10), counts("↑", s.base_ahead, "↓", s.base_behind)),
+                Style::new().fg(Color::Blue),
+            ));
         }
-        if s.behind > 0 {
-            git.push(Span::styled(format!("↓{}", s.behind), Style::new().fg(Color::Magenta)));
+        if s.ahead > 0 || s.behind > 0 {
+            parts.push(Span::styled(counts("⇡", s.ahead, "⇣", s.behind), Style::new().fg(Color::Magenta)));
         }
-        parts.extend(git);
     }
     if row.wt.branch.is_none() {
         parts.push(Span::styled(tr!("no branch"), DIM));
@@ -122,7 +216,7 @@ fn row_lines(row: &Row, shown: Option<&(std::path::PathBuf, Kind)>, selected: bo
     if row.shell {
         parts.push(Span::styled("$", DIM));
     }
-    if parts.is_empty() && selected {
+    if parts.is_empty() && selected && row.agents.is_empty() {
         parts.push(Span::styled(tr!("enter starts claude"), DIM));
     }
     let mut line2 = vec![Span::raw("  ")];
@@ -132,44 +226,151 @@ fn row_lines(row: &Row, shown: Option<&(std::path::PathBuf, Kind)>, selected: bo
         }
         line2.push(p);
     }
-    let mut lines = vec![line1, Line::from(line2)];
-    if let Some(note) = note(row).filter(|_| with_note) {
-        // selection bar + indent
-        lines.push(Line::styled(format!("  {}", truncate(&note, width.saturating_sub(3))), DIM));
-    }
-    lines
+    vec![line1, Line::from(line2)]
 }
 
-/// What a waiting claude said (quoted) or wants to do.
-fn note(row: &Row) -> Option<String> {
-    match row.claude {
-        Agent::Waiting(Reason::Permission) if !row.note.is_empty() => Some(row.note.clone()),
-        Agent::Waiting(_) if !row.note.is_empty() => Some(format!("“{}”", row.note)),
-        _ => None,
+/// `↑2↓1`, leaving out zeros.
+fn counts(up: &str, a: u32, down: &str, b: u32) -> String {
+    let one = |sign: &str, n: u32| if n > 0 { format!("{sign}{n}") } else { String::new() };
+    one(up, a) + &one(down, b)
+}
+
+/// One line under a worktree for each of its agents: `├ ⠹ 2 ✳ task title ◀ 1m`.
+fn agent_line(agent: &Agent, last: bool, is_shown: bool, unseen: bool, selected: bool, width: usize) -> Line<'static> {
+    let branch = if last { "  └ " } else { "  ├ " };
+    let n = agent.kind.agent().unwrap_or(1).to_string();
+    let mut num_style = ACCENT;
+    if is_shown || unseen {
+        num_style = num_style.bold();
     }
+    if selected {
+        num_style = num_style.patch(SELECTED).bold();
+    }
+    let suffix = if is_shown { " ◀" } else { "" };
+    let used = 1 + 4 + 2 + n.chars().count() + 1 + suffix.chars().count();
+    let why = reason(agent, unseen);
+    let what_style = if why.is_some() { age_style(agent).not_dim() } else { DIM };
+    let what = why.unwrap_or_else(|| if agent.running { agent.title.clone() } else { tr!("exited") });
+    let age = state_age(agent).map(ago).unwrap_or_default();
+    let (what, pad) = with_age(what, width.saturating_sub(used), &age);
+    Line::from(vec![
+        Span::styled(branch, DIM),
+        state_icon(Some(agent), unseen),
+        Span::styled(n, num_style),
+        Span::raw(" "),
+        Span::styled(what, what_style),
+        Span::styled(suffix, ACCENT),
+        Span::raw(pad),
+        Span::styled(age, age_style(agent)),
+    ])
+}
+
+/// Spelled-out status of the selected worktree (and agent), above the help.
+fn draw_details(f: &mut Frame, app: &App, area: Rect) {
+    let Some(row) = app.selected() else { return };
+    let w = area.width as usize;
+    let git_line = match &row.status {
+        _ if row.wt.prunable => tr!("folder no longer exists"),
+        None => tr!("git status…"),
+        Some(s) => {
+            let mut v = Vec::new();
+            if let Some(b) = &s.base {
+                v.push(match (s.base_ahead, s.base_behind) {
+                    (0, 0) => tr!("up to date with {}", b),
+                    (a, 0) => tr!("{} ahead of {}", a, b),
+                    (0, n) => tr!("{} behind {}", n, b),
+                    (a, n) => format!("{b}: +{a} −{n}"),
+                });
+            }
+            if s.ahead > 0 || s.behind > 0 {
+                v.push(format!("origin ⇡{} ⇣{}", s.ahead, s.behind));
+            }
+            if v.is_empty() {
+                v.push(if s.changed == 0 { tr!("clean") } else { tr!("{} changed files", s.changed) });
+            }
+            v.join(" · ")
+        }
+    };
+    // the selected agent row, else the agent that most needs the user
+    let agent = match app.selected_entry() {
+        Entry::Agent(_, k) => row.agents.iter().find(|a| a.kind == k),
+        _ => row.lead_agent(),
+    };
+    let name = agent.map(|a| a.kind.label()).unwrap_or_else(|| "claude".into());
+    let claude_line = match agent {
+        None if row.agents.is_empty() => tr!("{}: not started", name),
+        None => tr!("{}: exited", name),
+        Some(a) if !a.running => tr!("{}: exited", name),
+        Some(a) => match (a.state, state_age(a)) {
+            (None, _) => tr!("{}: no status yet", name),
+            (Some(st), Some(age)) => tr!("{}: {} for {}", name, st.describe(), ago(age)),
+            (Some(st), None) => format!("{name}: {}", st.describe()),
+        },
+    };
+    let claude_style = match agent.and_then(Agent::live_state) {
+        Some(s) if s.blocked() => DANGER,
+        Some(ClaudeState::Working) => Style::new().fg(Color::Yellow),
+        _ => DIM,
+    };
+    let lines = vec![
+        Line::from(Span::styled("─".repeat(w), DIM)),
+        Line::from(Span::styled(truncate(&git_line, w), DIM)),
+        Line::from(Span::styled(truncate(&claude_line, w), claude_style)),
+    ];
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     app.list_area = area;
     let width = area.width as usize;
     let selected = app.list.selected();
-    let new_style = Style::new().fg(Color::Green);
-    let new_item = ListItem::new(Line::from(vec![
-        Span::styled(tr!("+ new worktree"), if selected == Some(0) { new_style.patch(SELECTED).bold() } else { new_style }),
-        Span::styled("  n", DIM),
-    ]));
-    // Notes are the first thing to go when the list doesn't fit; the selected row keeps its own.
-    let notes = if app.cfg.show_last_text { app.rows.iter().filter(|r| note(r).is_some()).count() } else { 0 };
-    let roomy = 1 + app.rows.len() * 2 + notes <= area.height as usize;
-    let mut items = vec![new_item];
-    for (i, r) in app.rows.iter().enumerate() {
-        let is_selected = selected == Some(i + 1);
-        let with_note = app.cfg.show_last_text && (roomy || is_selected);
-        items.push(ListItem::new(row_lines(r, app.shown.as_ref(), is_selected, with_note, width)));
+    let app_ref: &App = app;
+    // (lines, note) of each entry
+    let mut blocks: Vec<(Vec<Line>, Option<Line>)> = Vec::new();
+    for (e, entry) in app_ref.entries.iter().enumerate() {
+        let is_selected = selected == Some(e);
+        blocks.push(match *entry {
+            Entry::New => {
+                let style = Style::new().fg(Color::Green);
+                let style = if is_selected { style.patch(SELECTED).bold() } else { style };
+                (vec![Line::from(vec![Span::styled(tr!("+ new worktree"), style), Span::styled("  n", DIM)])], None)
+            }
+            Entry::Wt(i) => {
+                let row = &app_ref.rows[i];
+                let note = match row.agents.as_slice() {
+                    [a] => note_line(a, app_ref.unseen(&row.wt.path, a), "  ", width),
+                    _ => None,
+                };
+                (row_lines(app_ref, row, is_selected, width), note)
+            }
+            Entry::Agent(i, kind) => {
+                let row = &app_ref.rows[i];
+                let pos = row.agents.iter().position(|a| a.kind == kind).unwrap_or(0);
+                let agent = &row.agents[pos];
+                let last = pos + 1 == row.agents.len();
+                let shown = app_ref.shown.as_ref().is_some_and(|(p, k)| *p == row.wt.path && *k == kind);
+                let unseen = app_ref.unseen(&row.wt.path, agent);
+                let note = note_line(agent, unseen, if last { "      " } else { "  │   " }, width);
+                (vec![agent_line(agent, last, shown, unseen, is_selected, width)], note)
+            }
+        });
     }
+    // Notes are the first thing to go when the list doesn't fit; the selected item keeps its own.
+    let show = app_ref.cfg.show_last_text;
+    let full: usize = blocks.iter().map(|(l, n)| l.len() + n.is_some() as usize).sum();
+    let roomy = full <= area.height as usize;
+    let items: Vec<ListItem> = blocks
+        .into_iter()
+        .enumerate()
+        .map(|(e, (mut lines, note))| {
+            lines.extend(note.filter(|_| show && (roomy || selected == Some(e))));
+            ListItem::new(lines)
+        })
+        .collect();
+    let nothing = app_ref.entries.len() == 1 && !app_ref.filter.is_empty();
     app.heights = items.iter().map(|i| i.height() as u16).collect();
     f.render_stateful_widget(List::new(items).highlight_symbol("▌"), area, &mut app.list);
-    if app.rows.is_empty() && !app.filter.is_empty() && area.height > 2 {
+    if nothing && area.height > 2 {
         let lines: Vec<Line> = wrap(&tr!("no worktree matches"), width.saturating_sub(1))
             .into_iter()
             .map(|l| Line::styled(format!(" {l}"), DIM))
@@ -194,9 +395,9 @@ fn message_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         return Vec::new();
     }
     let Some(row) = app.selected() else { return Vec::new() };
-    let is_shown = app.shown.as_ref().is_some_and(|(p, _)| p == &row.wt.path);
+    let age = row.lead_agent().and_then(state_age).map(ago).unwrap_or_default();
     let name = row.wt.name();
-    if name.chars().count() <= name_width(is_shown, width) {
+    if name.chars().count() <= name_room(is_shown(app, row), &age, width) {
         return Vec::new();
     }
     wrap(&name, width).into_iter().map(|l| Line::styled(l, DIM)).collect()
@@ -241,8 +442,14 @@ fn bottom_lines(app: &App, width: usize) -> Bottom {
         Mode::ConfirmBranch(b) => {
             confirm(tr!("delete branch {} too?", b), &[], tr!("y deletes · D forces · esc keeps"), width)
         }
+        Mode::ConfirmClose(wt, agent) => confirm(
+            tr!("close {} in {}? it is still running", agent.label(), wt.name()),
+            &[],
+            tr!("y closes · esc cancels"),
+            width,
+        ),
         Mode::ConfirmQuitAll => {
-            let n = app.count_agents(|a| !matches!(a, Agent::NotStarted | Agent::Exited));
+            let n = app.rows.iter().flat_map(|r| &r.agents).filter(|a| a.running).count();
             let risks = if n > 0 { vec![tr!("claudes that will be closed: {}", n)] } else { Vec::new() };
             confirm(tr!("quit everything?"), &risks, tr!("y quits · esc cancels"), width)
         }
@@ -262,7 +469,8 @@ fn key_hints() -> Vec<Line<'static>> {
     };
     vec![
         line(&[("enter", "claude".into()), ("m", tr!("menu")), ("n", tr!("new"))]),
-        line(&[("t", tr!("shell")), ("/", tr!("filter")), ("?", tr!("help"))]),
+        line(&[("t", tr!("shell")), ("a", tr!("new agent"))]),
+        line(&[("w", tr!("next")), ("/", tr!("filter")), ("?", tr!("help"))]),
         line(&[("q", tr!("detach")), ("Q", tr!("quit all"))]),
     ]
 }
@@ -293,10 +501,10 @@ fn confirm(question: String, risks: &[String], hint: String, width: usize) -> Bo
 }
 
 /// Action menu for `wt`, anchored below the selected row (or above when it doesn't fit).
-fn draw_menu(f: &mut Frame, app: &mut App, wt: &crate::git::Worktree, sel: usize) {
+fn draw_menu(f: &mut Frame, app: &mut App, wt: &crate::git::Worktree, agent: Kind, has_agent: bool, sel: usize) {
     let screen = f.area();
-    let items = menu_items(wt);
-    let rows = menu_rows(wt, sel, screen.height.saturating_sub(2) as usize);
+    let items = menu_items(wt, has_agent);
+    let rows = menu_rows(&items, sel, screen.height.saturating_sub(2) as usize);
     let h = rows.len() as u16 + 2;
     let index = app.list.selected().unwrap_or(0);
     let row_top = app.list_area.y + item_top(index, app.list.offset(), &app.heights);
@@ -317,14 +525,14 @@ fn draw_menu(f: &mut Frame, app: &mut App, wt: &crate::git::Worktree, sel: usize
         .map(|row| {
             let Some(item) = row else { return Line::styled("─".repeat(inner), DIM) };
             let selected = items.get(sel) == Some(item);
-            let mut label = if *item == MenuItem::Delete { DANGER } else { Style::new() };
+            let mut label = if matches!(item, MenuItem::Delete | MenuItem::CloseAgent) { DANGER } else { Style::new() };
             if selected {
                 label = label.patch(SELECTED).bold();
             }
             Line::from(vec![
                 Span::styled(if selected { "▌" } else { " " }, ACCENT),
                 Span::styled(format!("{}  ", item.key()), ACCENT.bold()),
-                Span::styled(item.label(), label),
+                Span::styled(item.label(agent), label),
             ])
         })
         .collect();
@@ -347,10 +555,6 @@ fn draw_help(f: &mut Frame, jump_key: &str) {
     let entry = |key: &str, style: Style, label: String| {
         Line::from(vec![Span::styled(format!(" {key:<6}"), style), Span::raw(label)])
     };
-    let state = |agent: Agent| {
-        let (glyph, style, label) = agent_look(agent);
-        entry(glyph, style, if agent == Agent::NotStarted { tr!("claude not started") } else { label })
-    };
     let key = |k: &str, label: String| entry(k, ACCENT.bold(), label);
     let mut lines = vec![
         head(tr!("keys")),
@@ -358,20 +562,21 @@ fn draw_help(f: &mut Frame, jump_key: &str) {
         key("tab", tr!("last used pane")),
         key("m", tr!("actions menu")),
         key("t", tr!("claude / shell")),
-        key(".", tr!("next waiting")),
+        key("a x", tr!("new / close agent")),
+        key("w", tr!("next waiting")),
         key(jump_key, tr!("same, anywhere")),
         key("/", tr!("filter list")),
         key("r", tr!("refresh")),
         key("q", tr!("detach, keep running")),
         head(tr!("states")),
-        entry("◆", Style::new().fg(Color::Yellow).bold(), tr!("your turn")),
-        state(Agent::Working),
-        state(Agent::Open),
-        state(Agent::Exited),
-        state(Agent::NotStarted),
+        entry("!", DANGER.bold(), tr!("blocked, needs you")),
+        entry("●", Style::new().fg(Color::Green).bold(), tr!("finished, not seen")),
+        entry("⠹", Style::new().fg(Color::Yellow), tr!("working")),
+        entry("○", DIM, tr!("no claude running")),
         entry("◀", ACCENT, tr!("on the right")),
         entry("3M", Style::new().fg(Color::Yellow), tr!("changed files")),
-        entry("↑2 ↓1", Style::new().fg(Color::Magenta), tr!("ahead / behind")),
+        entry("↑2 ↓1", Style::new().fg(Color::Blue), tr!("ahead / behind base")),
+        entry("⇡2 ⇣1", Style::new().fg(Color::Magenta), tr!("ahead / behind origin")),
         entry("$", DIM, tr!("shell open")),
     ];
     // Keep the way out visible even when the screen cuts the list.
@@ -384,55 +589,43 @@ fn draw_help(f: &mut Frame, jump_key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::{Status, Worktree};
 
-    fn text(row: &Row, selected: bool) -> Vec<String> {
-        row_lines(row, None, selected, true, 30).iter().map(|l| l.to_string().trim_end().to_string()).collect()
-    }
-
-    fn row(name: &str, claude: Agent) -> Row {
-        Row {
-            wt: Worktree {
-                path: "/x".into(),
-                head: String::new(),
-                branch: Some(name.into()),
-                is_main: false,
-                prunable: false,
-                locked: false,
-            },
-            status: Some(Status::default()),
-            claude,
-            since: 0,
-            note: String::new(),
-            shell: false,
+    fn agent(state: ClaudeState, note: &str) -> Agent {
+        Agent {
+            kind: Kind::Claude(1),
+            running: true,
+            title: "✳ Fix login".into(),
+            state: Some(state),
+            state_at: Some(now_secs() - 240),
+            note: note.into(),
+            pane: "%1".into(),
         }
     }
 
     #[test]
-    fn quiet_rows_stay_quiet_and_states_are_named() {
-        assert_eq!(text(&row("a", Agent::NotStarted), false), ["○ a", ""]);
-        assert_eq!(text(&row("a", Agent::NotStarted), true), ["○ a", "  enter starts claude"]);
-        let mut r = row("a", Agent::Waiting(Reason::Permission));
-        r.note = "Bash: cargo publish --dry-run --verbose".into();
-        r.status = Some(Status { changed: 3, ahead: 2, behind: 0 });
-        r.shell = true;
-        assert_eq!(text(&r, false), ["◆ a", "  needs permission 3M ↑2 $", "  Bash: cargo publish --dry-…"]);
-        r.claude = Agent::Waiting(Reason::Done);
-        r.note = "All green.".into();
-        assert_eq!(text(&r, false)[2], "  “All green.”");
-        r.claude = Agent::Working; // an old note says nothing about the present
-        assert_eq!(text(&r, false).len(), 2);
+    fn notes_only_for_agents_that_need_the_user() {
+        let note = |a: &Agent, unseen| note_line(a, unseen, "  ", 30).map(|l| l.to_string());
+        let ask = agent(ClaudeState::Waiting, "Bash: cargo publish --dry-run --verbose");
+        assert_eq!(note(&ask, false).unwrap(), "  Bash: cargo publish --dry-…");
+        let done = agent(ClaudeState::Done, "All green.");
+        assert_eq!(note(&done, true).unwrap(), "  “All green.”");
+        assert_eq!(note(&done, false), None);
+        assert_eq!(note(&agent(ClaudeState::Working, "old"), false), None);
     }
 
     #[test]
-    fn rows_and_prompts_fit_the_sidebar() {
-        let long = "feat/checkout-payment-retry-backoff-v2-final";
-        for shown in [None, Some(("/x".into(), Kind::Claude))] {
-            let line = &row_lines(&row(long, Agent::Working), shown.as_ref(), true, true, 30)[0];
-            // one column goes to the selection bar
-            assert!(line.width() <= 29, "{line}");
-        }
-        let b = confirm(tr!("delete {}?", long), &[tr!("its claude session will be closed")], tr!("y deletes · esc cancels"), 30);
+    fn agent_rows_say_why_and_fit() {
+        let line = agent_line(&agent(ClaudeState::Waiting, ""), true, true, false, true, 30);
+        assert!(line.to_string().contains("needs per") && line.to_string().ends_with("4m"), "{line}");
+        assert!(line.width() <= 29);
+        let line = agent_line(&agent(ClaudeState::Working, ""), false, false, false, false, 30);
+        assert!(line.to_string().contains("✳ Fix login"), "{line}");
+    }
+
+    #[test]
+    fn prompts_fit_the_sidebar() {
+        let q = tr!("delete {}?", "feat/checkout-payment-retry-backoff-v2-final");
+        let b = confirm(q, &[tr!("uncommitted files lost: {}", 3)], tr!("y deletes · esc cancels"), 30);
         assert!(b.lines.iter().all(|l| l.width() <= 30));
     }
 }
