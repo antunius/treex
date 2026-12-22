@@ -1,0 +1,28 @@
+# Pushing a tag like v0.2.0 tests, builds every platform and publishes a GitHub release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup toolchain install 1.85 --profile minimal && rustup default 1.85
+      - run: scripts/dist.sh
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}

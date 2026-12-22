@@ -148,7 +148,9 @@ fn repo_without_commits_is_detected_and_error_is_short() {
     sh(&repo, "git init -q -b main");
     assert!(!git::has_commits(&repo));
     let err = git::add_worktree(&repo, &tmp.path().join("wt"), "teste", "main").unwrap_err().to_string();
-    assert_eq!(err, "git worktree add: invalid reference: main");
+    // the wording depends on the git version, but it names the base and never the folders
+    assert!(err.starts_with("git worktree add: ") && err.contains("main"), "{err}");
+    assert!(!err.contains(&*tmp.path().to_string_lossy()) && err.len() < 100, "{err}");
 
     let (_tmp2, ok) = temp_repo();
     assert!(git::has_commits(&ok));
@@ -186,6 +188,29 @@ fn pull_fast_forwards_worktree_with_and_without_upstream() {
     // no origin at all -> clear error, no hang
     let (_tmp2, lonely) = temp_repo();
     assert!(git::pull(&lonely, Some("main")).is_err());
+}
+
+#[test]
+fn panes_are_found_without_a_utf8_locale() {
+    if !treex::tmux::installed() {
+        return;
+    }
+    let name = format!("treex-test-locale-{}", std::process::id());
+    let t = Tmux::new(&name);
+    let tui = t.run(&["new-session", "-d", "-s", "l", "-P", "-F", "#{pane_id}", "sleep 600"]).unwrap();
+    let result = std::panic::catch_unwind(|| {
+        t.set_pane_option(&tui, "@treex_kind", "tui").unwrap();
+        let out = t
+            .command()
+            .args(["list-panes", "-F", "#{pane_id}\t#{@treex_kind}"])
+            .env("LC_ALL", "C")
+            .env_remove("TMUX")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), format!("{tui}\ttui"));
+    });
+    let _ = t.run(&["kill-server"]);
+    result.unwrap();
 }
 
 #[test]

@@ -35,10 +35,25 @@ O `treex` mostra as worktrees do repositório numa lista à esquerda e um termin
 
 ## Instalação
 
-Requer macOS ou Linux, [tmux](https://github.com/tmux/tmux) 3.2+, Rust 1.85+ e o [Claude Code](https://claude.com/claude-code) (`claude`) no PATH.
+Requer [tmux](https://github.com/tmux/tmux) 3.2+, git e o [Claude Code](https://claude.com/claude-code) (`claude`) no PATH.
+
+| plataforma | binário | tmux |
+|---|---|---|
+| macOS (Apple Silicon e Intel) | sim | `brew install tmux` |
+| Linux (x86_64 e arm64, qualquer distro) | sim, estático | `sudo apt install tmux` ou o gerenciador de pacotes da sua distro |
+| Windows 10/11 | pelo [WSL](https://learn.microsoft.com/windows/wsl/install), com o binário de Linux | dentro do WSL: `sudo apt install tmux` |
+
+Não há versão nativa para Windows, porque o tmux não roda nele. No WSL, instale também o git e o `claude` lá dentro.
+
+Para instalar a última [release](https://github.com/antunius/treex/releases) em `~/.local/bin`:
 
 ```sh
-brew install tmux
+curl -fsSL https://raw.githubusercontent.com/antunius/treex/main/install.sh | sh
+```
+
+Ou compile com Rust 1.85+:
+
+```sh
 cargo install --git https://github.com/antunius/treex
 # ou, a partir de um clone:
 cargo install --path .
@@ -70,8 +85,8 @@ No topo da lista fica o item **`+ nova worktree`**: Enter ou clique nele cria um
 | `p` | pull (`--ff-only`; usa o upstream ou `origin <branch>`), roda em background |
 | `f` | fetch do origin, também em background |
 | `R` | reiniciar o agente do zero, sem mexer no shell nem nos outros agentes |
-| `y` | copiar o caminho da worktree |
-| `F` | abrir no Finder |
+| `y` | copiar o caminho da worktree (veja [Notas por plataforma](#notas-por-plataforma)) |
+| `F` | abrir no gerenciador de arquivos (Finder, Explorer no WSL ou `xdg-open`) |
 | `d` | deletar a worktree (não aparece na principal); antes, lista o que seria perdido |
 
 No menu: ↑/↓ e Enter, a letra do item, ou clique. Esc ou clique fora fecha. As letras do menu também funcionam direto da lista.
@@ -164,6 +179,11 @@ A interface vem em inglês por padrão. Para usar em português:
 
 A barra de status do tmux pega o idioma quando a sessão é criada.
 
+### Notas por plataforma
+
+- **Área de transferência:** `y` usa `pbcopy` no macOS, `clip.exe` no WSL e `wl-copy`, `xclip` ou `xsel` no Linux. Sem nenhum deles, por exemplo via SSH, o tmux pede ao seu terminal para copiar (OSC 52), e o terminal precisa ter suporte.
+- **IntelliJ no Linux e no WSL:** o `treex` procura no PATH o `idea` (script do JetBrains Toolbox), os comandos dos snaps e o `idea.sh`. Para qualquer outro caso, coloque o seu comando em `ide`.
+
 ## Como funciona
 
 - **Servidor tmux próprio:** o `treex` usa um socket só dele (`tmux -L treex`), então não interfere no seu tmux. Cada repositório tem uma sessão `treex-<repo>`.
@@ -180,7 +200,10 @@ Para debug, `tmux -L treex attach` acessa a sessão diretamente. As variáveis d
 ```sh
 cargo test     # unit + integração (git em repositório temporário e tmux num socket isolado)
 cargo clippy --all-targets -- -D warnings
+scripts/dist.sh   # em um Mac: pacotes de release de todas as plataformas, em dist/
 ```
+
+Para lançar uma versão, ajuste a versão no `Cargo.toml` e faça push de uma tag igual (`v0.2.0`). O GitHub Actions roda os testes no macOS e no Linux, gera os binários e os publica.
 
 As traduções ficam em `src/i18n.rs`. O texto em inglês é a chave, e um teste falha se algum `tr!("…")` não tiver a versão pt-BR.
 

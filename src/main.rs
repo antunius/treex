@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use treex::app::App;
 use treex::config::{Config, config_path};
+use treex::launch::Platform;
 use treex::tmux::{self, Kind, Tmux};
 use treex::util::shell_quote;
 use treex::workspace::Workspace;
@@ -78,7 +79,7 @@ fn run() -> Result<()> {
     i18n::set(i18n::resolve(cfg.as_ref().map(|c| c.lang.as_str()).unwrap_or("")));
     let cfg = cfg?;
     if !tmux::installed() {
-        bail!("{}", tr!("treex needs tmux. Install it with: brew install tmux"));
+        bail!("{}", Platform::current().tmux_hint());
     }
 
     if cli.toggle_shell || cli.next {

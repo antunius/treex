@@ -57,7 +57,7 @@ impl Kind {
 }
 
 /// Shells a claude pane falls back to once claude exits (`sh` is left out: it can be a wrapper).
-const SHELLS: &[&str] = &["zsh", "bash", "fish", "tcsh", "csh", "ksh", "dash", "nu", "elvish", "xonsh"];
+const SHELLS: &[&str] = &["zsh", "bash", "fish", "tcsh", "csh", "ksh", "dash", "ash", "nu", "elvish", "xonsh"];
 
 fn is_shell(cmd: &str) -> bool {
     let name = cmd.trim().trim_start_matches('-');
@@ -163,6 +163,8 @@ impl Tmux {
 
     pub fn command(&self) -> Command {
         let mut c = Command::new("tmux");
+        // Without a UTF-8 locale (LANG=C on servers), tmux would replace the tabs we parse by `_`.
+        c.arg("-u");
         match &self.socket_path {
             Some(p) => c.arg("-S").arg(p),
             None => c.arg("-L").arg(&self.socket),
