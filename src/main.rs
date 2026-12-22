@@ -3,6 +3,7 @@ use clap::Parser;
 use crossterm::event::{self, Event, KeyEventKind};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 use treex::app::App;
 use treex::config::{Config, config_path};
@@ -11,7 +12,7 @@ use treex::tmux::{self, Kind, Tmux};
 use treex::util::shell_quote;
 use treex::workspace::Workspace;
 use treex::i18n::Lang;
-use treex::{git, hooks, i18n, tr, ui};
+use treex::{git, hooks, i18n, tr, ui, update};
 
 const BANNER: &str = r#"
                __
@@ -43,6 +44,10 @@ struct Cli {
     /// Choose the interface language (English / Português) again
     #[arg(long)]
     setup: bool,
+    /// Don't look for a new version this time
+    // Also passed by the previous version when it reopens after updating: keep it.
+    #[arg(long)]
+    no_update: bool,
     /// (internal) called by the claude hooks: records the state on the pane
     #[arg(long, hide = true)]
     hook: Option<String>,
@@ -107,8 +112,28 @@ fn run() -> Result<()> {
     if cli.inner {
         run_tui(cfg, root)
     } else {
+        if cfg.auto_update && !cli.no_update {
+            self_update();
+        }
         bootstrap(&cfg, &root)
     }
+}
+
+/// Install a newer release, if there is one, and reopen in it. Any failure is reported and
+/// treex opens in the current version.
+fn self_update() {
+    let Some(exe) = update::installed_binary() else { return };
+    let releases = update::releases_url();
+    let Some(tag) = update::check(&releases) else { return };
+    println!("{}", tr!("updating treex {} → {}…", update::CURRENT, tag.trim_start_matches('v')));
+    let err = match update::install(&releases, &tag, &exe) {
+        // only returns if it fails
+        Ok(()) => Command::new(&exe).args(std::env::args_os().skip(1)).arg("--no-update").exec().into(),
+        Err(e) => e,
+    };
+    eprintln!("treex: {}", tr!("couldn't update ({}). Opening {}; auto_update = false in config.toml turns this off", format!("{err:#}"), update::CURRENT));
+    // tmux is about to take over the screen
+    std::thread::sleep(Duration::from_secs(3));
 }
 
 /// Claude command with the state hooks. The settings file is written once per TUI (`write`),
@@ -180,6 +205,12 @@ fn bootstrap(cfg: &Config, root: &Path) -> Result<()> {
             .find(|p| p.kind == Some(Kind::Tui));
         match tui {
             Some(p) => {
+                // The list still runs the version from before an update: restart it alone.
+                // It finds the other panes again by their tags.
+                let running = t.run(&["show-options", "-pqv", "-t", &p.id, "@treex_version"]);
+                if running.is_ok_and(|v| v != update::CURRENT) {
+                    t.respawn_pane(&p.id, root, Some(&inner_cmd))?;
+                }
                 let _ = t.run(&["select-window", "-t", &p.id]);
                 let _ = t.select_pane(&p.id);
             }
@@ -204,6 +235,7 @@ fn run_tui(cfg: Config, root: PathBuf) -> Result<()> {
     let t = Tmux::default();
     let session = t.session_of(&tui_pane)?;
     t.set_pane_option(&tui_pane, "@treex_kind", Kind::Tui.as_str())?;
+    t.set_pane_option(&tui_pane, "@treex_version", update::CURRENT)?;
     let _ = t.run(&["rename-window", "-t", &tui_pane, "treex"]);
 
     let ws = Workspace {

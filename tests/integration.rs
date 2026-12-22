@@ -516,3 +516,32 @@ fn jump_visits_agents_in_order_and_bell_rings_once() {
     let _ = t.run(&["kill-server"]);
     result.unwrap();
 }
+
+#[test]
+fn update_replaces_the_binary_only_when_the_checksum_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    sh(tmp.path(), r#"
+        mkdir -p bin releases/download/v9.9.9 && cd releases/download/v9.9.9
+        printf '#!/bin/sh\necho treex 9.9.9\n' > treex && chmod +x treex
+        for t in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            tar -czf treex-$t.tar.gz treex
+            if command -v sha256sum >/dev/null; then sha256sum treex-$t.tar.gz; else shasum -a 256 treex-$t.tar.gz; fi > treex-$t.tar.gz.sha256
+        done
+        echo old > ../../../bin/treex"#);
+    let exe = tmp.path().join("bin/treex");
+    let releases = format!("file://{}/releases", tmp.path().display());
+
+    assert!(treex::update::install(&releases, "v9.9.8", &exe).is_err(), "no such release");
+    assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old\n");
+
+    treex::update::install(&releases, "v9.9.9", &exe).unwrap();
+    let out = Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "treex 9.9.9\n");
+
+    std::fs::write(&exe, "old\n").unwrap();
+    sh(tmp.path(), "for f in releases/download/v9.9.9/*.tar.gz; do echo x >> $f; done");
+    let err = treex::update::install(&releases, "v9.9.9", &exe).unwrap_err();
+    assert_eq!(err.to_string(), "checksum mismatch");
+    assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old\n");
+    assert_eq!(std::fs::read_dir(tmp.path().join("bin")).unwrap().count(), 1, "leftovers");
+}

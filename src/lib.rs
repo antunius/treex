@@ -9,5 +9,6 @@ pub mod i18n;
 pub mod launch;
 pub mod tmux;
 pub mod ui;
+pub mod update;
 pub mod util;
 pub mod workspace;

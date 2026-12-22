@@ -172,6 +172,13 @@ pub const PT_BR: &[(&str, &str)] = &[
     ("missing --pane", "sem --pane"),
     ("failed to start tmux", "falha ao iniciar o tmux"),
     ("--inner must run inside tmux; just run `treex`", "--inner precisa rodar dentro do tmux; rode só `treex`"),
+    // self-update
+    ("updating treex {} → {}…", "atualizando o treex {} → {}…"),
+    (
+        "couldn't update ({}). Opening {}; auto_update = false in config.toml turns this off",
+        "não consegui atualizar ({}). Abrindo a {}; auto_update = false no config.toml desliga isso",
+    ),
+    ("no permission to write in {}", "sem permissão para escrever em {}"),
     // tmux status bar
     // filter, help, waiting agents, confirmations
     ("C-q list", "C-q lista"),
@@ -295,6 +302,7 @@ mod tests {
             include_str!("config.rs"),
             include_str!("workspace.rs"),
             include_str!("hooks.rs"),
+            include_str!("update.rs"),
         ];
         let mut missing = Vec::new();
         let mut found = 0;
