@@ -52,7 +52,7 @@ Dentro de qualquer repositório git, rode `treex` (ou `treex --repo <path>`).
 
 ### Na lista (esquerda)
 
-No topo da lista fica o item **`+ nova worktree`**: Enter ou clique nele cria uma worktree nova (nome da branch e depois a base, que vem com `main`).
+No topo da lista fica o item **`+ nova worktree`**: Enter ou clique nele cria uma worktree nova. Digite o nome da branch e depois escolha a base na lista de branches locais e remotas (`main` vem primeiro). Use ↑/↓ e Enter ou clique; digitar filtra a lista, e também dá para usar uma tag ou commit.
 
 **Enter ou clique** numa worktree abre o **menu de ações**:
 

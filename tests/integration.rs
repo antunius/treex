@@ -64,6 +64,23 @@ fn default_base_is_main_even_on_other_branch() {
 }
 
 #[test]
+fn base_branches_lists_default_then_local_then_remote() {
+    let (tmp, repo) = temp_repo();
+    sh(&repo, "git branch feat/a");
+    sh(tmp.path(), "git clone -q repo clone");
+    let clone = tmp.path().join("clone");
+    sh(&clone, "git branch dev");
+    assert_eq!(git::base_branches(&clone, "main"), ["main", "dev", "origin/feat/a", "origin/main"]);
+
+    // a new branch from a remote base only tracks its own counterpart
+    let (x, a) = (tmp.path().join("x"), tmp.path().join("a"));
+    git::add_worktree(&clone, &x, "x", "origin/main").unwrap();
+    assert!(!git::has_upstream(&x));
+    git::add_worktree(&clone, &a, "feat/a", "origin/feat/a").unwrap();
+    assert!(git::has_upstream(&a));
+}
+
+#[test]
 fn existing_branch_is_checked_out_not_created() {
     let (_tmp, repo) = temp_repo();
     sh(&repo, "git branch old");

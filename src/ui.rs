@@ -1,4 +1,4 @@
-use crate::app::{App, ITEM_HEIGHT, Mode, Row, menu_items};
+use crate::app::{App, ITEM_HEIGHT, Mode, Row, base_options, menu_items};
 use crate::tmux::Kind;
 use crate::tr;
 use crate::util::truncate;
@@ -10,8 +10,13 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    let bottom_h = match app.mode {
+    let bottom_h = match &app.mode {
         Mode::Normal | Mode::Menu { .. } => 3,
+        // title + input + hint around the branches, leaving part of the worktree list visible
+        Mode::NewBase { branches, input, .. } => {
+            let n = base_options(branches, input).len().min(area.height as usize) as u16;
+            (n + 3).min((area.height * 2 / 3).max(5))
+        }
         _ => 5,
     };
     // Enough wrapped lines for the whole message (the sidebar is narrow), capped.
@@ -51,8 +56,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_menu(f, app, &wt, sel);
         }
         Mode::NewBranch(input) => draw_input(f, bottom, &tr!("new worktree: branch"), input, &tr!("enter ok · esc cancels")),
-        Mode::NewBase { branch, input } => {
-            draw_input(f, bottom, &tr!("{} from", branch), input, &tr!("enter creates · esc cancels"))
+        Mode::NewBase { branch, input, branches, sel } => {
+            let title = tr!("{} from", branch);
+            let (input, options, sel) = (input.clone(), base_options(branches, input), *sel);
+            draw_base_picker(f, app, bottom, &title, &input, &options, sel);
         }
         Mode::ConfirmDelete(wt) => draw_confirm(f, bottom, &tr!("delete {}?", wt.name()), &tr!("y yes · any other key no")),
         Mode::ConfirmForce(wt) => draw_confirm(
@@ -144,17 +151,44 @@ fn draw_help(f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-fn draw_input(f: &mut Frame, area: Rect, title: &str, input: &str, hint: &str) {
-    let block = Block::new()
+fn input_block(title: &str) -> Block<'static> {
+    Block::new()
         .borders(Borders::TOP)
-        .title(Span::styled(format!(" {title} "), Style::new().fg(Color::Yellow).bold()));
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let shown: String = {
-        let n = input.chars().count();
-        input.chars().skip(n.saturating_sub(inner_w.saturating_sub(1))).collect()
-    };
+        .title(Span::styled(format!(" {title} "), Style::new().fg(Color::Yellow).bold()))
+}
+
+/// The typed text (its tail, when too long) with a cursor.
+fn input_line(input: &str, width: u16) -> Line<'static> {
+    let n = input.chars().count();
+    let shown: String = input.chars().skip(n.saturating_sub(width.saturating_sub(3) as usize)).collect();
+    Line::from(vec![Span::raw(" "), Span::raw(shown), Span::styled("█", Style::new().fg(Color::Yellow))])
+}
+
+/// Filter input with the matching base branches below it.
+fn draw_base_picker(f: &mut Frame, app: &mut App, area: Rect, title: &str, input: &str, options: &[String], sel: usize) {
+    let block = input_block(title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [top, list, hint] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    f.render_widget(Paragraph::new(input_line(input, area.width)), top);
+
+    let width = list.width.saturating_sub(2) as usize;
+    let items = options.iter().map(|b| ListItem::new(truncate(b, width)));
+    let widget = List::new(items)
+        .highlight_style(Style::new().bg(Color::Rgb(45, 50, 65)))
+        .highlight_symbol("▶ ");
+    app.base_area = list;
+    app.base_list.select(Some(sel));
+    f.render_stateful_widget(widget, list, &mut app.base_list);
+
+    f.render_widget(Paragraph::new(format!(" {}", tr!("↑↓ enter · type filters · esc"))).dim(), hint);
+}
+
+fn draw_input(f: &mut Frame, area: Rect, title: &str, input: &str, hint: &str) {
+    let block = input_block(title);
     let lines = vec![
-        Line::from(vec![Span::raw(" "), Span::raw(shown), Span::styled("█", Style::new().fg(Color::Yellow))]),
+        input_line(input, area.width),
         Line::raw(""),
         Line::from(Span::styled(format!(" {hint}"), Style::new().dim())),
     ];

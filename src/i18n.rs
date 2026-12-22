@@ -98,7 +98,7 @@ pub const PT_BR: &[(&str, &str)] = &[
     ("new worktree: branch", "nova worktree: branch"),
     ("enter ok · esc cancels", "enter ok · esc cancela"),
     ("{} from", "{} a partir de"),
-    ("enter creates · esc cancels", "enter cria · esc cancela"),
+    ("↑↓ enter · type filters · esc", "↑↓ enter · digite filtra"),
     ("delete {}?", "deletar {}?"),
     ("y yes · any other key no", "y sim · qualquer tecla não"),
     ("{} has uncommitted changes!", "{} tem mudanças não commitadas!"),
