@@ -11,6 +11,7 @@ pub struct Worktree {
     pub branch: Option<String>,
     pub is_main: bool,
     pub prunable: bool,
+    pub locked: bool,
 }
 
 impl Worktree {
@@ -30,8 +31,13 @@ impl Worktree {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Status {
     pub changed: usize,
+    /// Against the upstream.
     pub ahead: u32,
     pub behind: u32,
+    /// Ref the branch is compared to (the base it was created from), if any.
+    pub base: Option<String>,
+    pub base_ahead: u32,
+    pub base_behind: u32,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -66,6 +72,7 @@ pub fn parse_worktree_list(text: &str) -> Vec<Worktree> {
         let mut branch = None;
         let mut prunable = false;
         let mut bare = false;
+        let mut locked = false;
         for line in block.lines() {
             if let Some(p) = line.strip_prefix("worktree ") {
                 path = Some(PathBuf::from(p));
@@ -75,13 +82,15 @@ pub fn parse_worktree_list(text: &str) -> Vec<Worktree> {
                 branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
             } else if line.starts_with("prunable") {
                 prunable = true;
+            } else if line == "locked" || line.starts_with("locked ") {
+                locked = true;
             } else if line == "bare" {
                 bare = true;
             }
         }
         if let (Some(path), false) = (path, bare) {
             let is_main = out.is_empty();
-            out.push(Worktree { path, head, branch, is_main, prunable });
+            out.push(Worktree { path, head, branch, is_main, prunable, locked });
         }
     }
     out
@@ -106,6 +115,15 @@ pub fn parse_status(text: &str) -> Status {
     s
 }
 
+/// Parse `git rev-list --left-right --count A...B` -> (left, right).
+pub fn parse_left_right(text: &str) -> Option<(u32, u32)> {
+    let mut it = text.split_whitespace().map(|n| n.parse::<u32>());
+    match (it.next(), it.next()) {
+        (Some(Ok(l)), Some(Ok(r))) => Some((l, r)),
+        _ => None,
+    }
+}
+
 /// Main worktree root for any path inside a repo (or inside one of its worktrees).
 pub fn repo_root(path: &Path) -> Result<PathBuf> {
     git(path, &["rev-parse", "--git-dir"])
@@ -123,6 +141,43 @@ pub fn list_worktrees(root: &Path) -> Result<Vec<Worktree>> {
 
 pub fn status(path: &Path) -> Result<Status> {
     Ok(parse_status(&git(path, &["status", "--porcelain=2", "--branch"])?))
+}
+
+/// Status plus the counts against the base of the worktree's branch.
+pub fn full_status(root: &Path, wt: &Worktree) -> Result<Status> {
+    let mut s = status(&wt.path)?;
+    if let (Some(branch), false) = (&wt.branch, wt.is_main) {
+        let base = base_of(root, branch);
+        if &base != branch {
+            if let Ok((ahead, behind)) = base_counts(&wt.path, &base) {
+                s.base_ahead = ahead;
+                s.base_behind = behind;
+                s.base = Some(base);
+            }
+        }
+    }
+    Ok(s)
+}
+
+/// Remember the base a branch was created from (`branch.<b>.treexBase`).
+pub fn set_base(root: &Path, branch: &str, base: &str) -> Result<()> {
+    git(root, &["config", &format!("branch.{branch}.treexBase"), base])?;
+    Ok(())
+}
+
+/// Base recorded at creation, else the default branch.
+pub fn base_of(root: &Path, branch: &str) -> String {
+    match git(root, &["config", "--get", &format!("branch.{branch}.treexBase")]) {
+        Ok(b) if !b.trim().is_empty() => b.trim().to_string(),
+        _ => default_branch(root),
+    }
+}
+
+/// (ahead, behind) of HEAD relative to `base`.
+pub fn base_counts(path: &Path, base: &str) -> Result<(u32, u32)> {
+    let out = git(path, &["rev-list", "--left-right", "--count", &format!("{base}...HEAD")])?;
+    let (behind, ahead) = parse_left_right(&out).with_context(|| tr!("unexpected rev-list output"))?;
+    Ok((ahead, behind))
 }
 
 pub fn current_branch(root: &Path) -> Result<String> {
@@ -155,19 +210,48 @@ fn summary(out: &str) -> String {
     out.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("ok").to_string()
 }
 
+/// Commits reachable only from this worktree's HEAD. Removing a detached worktree loses them;
+/// with a branch checked out it is always 0, since the branch keeps them.
+pub fn orphan_commits(path: &Path) -> usize {
+    git(path, &["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes"])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Turn the common remote failures into a cause plus a next step; others pass through.
+fn explain_remote(e: anyhow::Error) -> anyhow::Error {
+    let msg = e.to_string();
+    let has = |s: &str| msg.contains(s);
+    let friendly = if has("does not appear to be a git repository") {
+        tr!("this repository has no 'origin' remote")
+    } else if has("couldn't find remote ref") {
+        tr!("branch not on origin yet: push it first")
+    } else if has("Not possible to fast-forward") || has("Diverging branches") {
+        tr!("diverged from the remote: merge or rebase in the shell (s)")
+    } else if has("would be overwritten") {
+        tr!("local changes would be overwritten: commit them first")
+    } else if has("Could not read from remote") || has("Could not resolve host") || has("could not read Username") {
+        tr!("couldn't reach origin: check your network and credentials")
+    } else {
+        return e;
+    };
+    anyhow::anyhow!(friendly)
+}
+
 /// Fast-forward pull. Uses the upstream if set, otherwise `origin <branch>`.
 pub fn pull(path: &Path, branch: Option<&str>) -> Result<String> {
     let out = if has_upstream(path) {
-        git(path, &["pull", "--ff-only"])?
+        git(path, &["pull", "--ff-only"]).map_err(explain_remote)?
     } else {
         let Some(b) = branch else { bail!("{}", tr!("detached HEAD worktree: no branch to pull")) };
-        git(path, &["pull", "--ff-only", "origin", b])?
+        git(path, &["pull", "--ff-only", "origin", b]).map_err(explain_remote)?
     };
     Ok(summary(&out))
 }
 
 pub fn fetch(path: &Path) -> Result<String> {
-    git(path, &["fetch", "origin"])?;
+    git(path, &["fetch", "origin"]).map_err(explain_remote)?;
     Ok("fetch ok".into())
 }
 
@@ -228,6 +312,10 @@ pub fn add_worktree(root: &Path, dir: &Path, branch: &str, base: &str) -> Result
         }
         args.extend(["-b", branch, &dir_s, base]);
         git(root, &args)?;
+        // remembered for the ahead/behind counts against the base
+        if base != "HEAD" {
+            let _ = set_base(root, branch, base);
+        }
     }
     Ok(())
 }
@@ -272,19 +360,21 @@ mod tests {
     const LIST: &str = "worktree /r/main\nHEAD aaa\nbranch refs/heads/main\n\n\
 worktree /r-wt/feat\nHEAD bbb\nbranch refs/heads/feat/x\n\n\
 worktree /r-wt/det\nHEAD ccc\ndetached\n\n\
-worktree /gone\nHEAD ddd\nbranch refs/heads/old\nprunable gitdir file points to non-existent location\n";
+worktree /gone\nHEAD ddd\nbranch refs/heads/old\nprunable gitdir file points to non-existent location\n\n\
+worktree /lk\nHEAD eee\nbranch refs/heads/lk\nlocked on usb disk\n";
 
     #[test]
     fn parses_worktree_list() {
         let w = parse_worktree_list(LIST);
-        assert_eq!(w.len(), 4);
+        assert_eq!(w.len(), 5);
         assert!(w[0].is_main);
         assert_eq!(w[0].branch.as_deref(), Some("main"));
         assert_eq!(w[1].name(), "feat/x");
         assert!(!w[1].is_main);
         assert_eq!(w[2].branch, None);
         assert_eq!(w[2].name(), "det");
-        assert!(w[3].prunable);
+        assert!(w[3].prunable && !w[3].locked);
+        assert!(w[4].locked);
     }
 
     #[test]
@@ -295,12 +385,20 @@ worktree /gone\nHEAD ddd\nbranch refs/heads/old\nprunable gitdir file points to 
     }
 
     #[test]
+    fn parses_left_right() {
+        assert_eq!(parse_left_right("5\t2\n"), Some((5, 2)));
+        assert_eq!(parse_left_right("0 0"), Some((0, 0)));
+        assert_eq!(parse_left_right(""), None);
+        assert_eq!(parse_left_right("x 1"), None);
+    }
+
+    #[test]
     fn parses_status() {
         let s = parse_status(
             "# branch.oid abc\n# branch.head feat\n# branch.upstream origin/feat\n# branch.ab +2 -1\n\
 1 .M N... 100644 100644 100644 a b src/x.rs\n? new.txt\n",
         );
-        assert_eq!(s, Status { changed: 2, ahead: 2, behind: 1 });
+        assert_eq!(s, Status { changed: 2, ahead: 2, behind: 1, ..Status::default() });
         assert_eq!(parse_status("# branch.head main\n"), Status::default());
     }
 

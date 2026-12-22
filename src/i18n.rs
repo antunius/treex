@@ -17,6 +17,14 @@ impl Lang {
             _ => None,
         }
     }
+
+    /// The value written to `lang` in config.toml.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::PtBr => "pt-BR",
+        }
+    }
 }
 
 static LANG: OnceLock<Lang> = OnceLock::new();
@@ -75,37 +83,52 @@ macro_rules! tr {
 }
 
 pub const PT_BR: &[(&str, &str)] = &[
+    // claude status (hooks) + details panel
+    ("no agent is waiting for you", "nenhum agente esperando você"),
+    ("folder no longer exists", "a pasta não existe mais"),
+    ("git status…", "status git…"),
+    ("up to date with {}", "em dia com {}"),
+    ("{} ahead of {}", "{} à frente de {}"),
+    ("{} behind {}", "{} atrás de {}"),
+    ("clean", "limpa"),
+    ("{} changed files", "{} arquivos alterados"),
+    ("{}: not started", "{}: não iniciado"),
+    ("{}: exited", "{}: encerrado"),
+    ("{}: no status yet", "{}: sem status ainda"),
+    ("{}: {} for {}", "{}: {} há {}"),
+    ("next", "próxima"),
+    ("saved in {}", "salvo em {}"),
+    ("unexpected rev-list output", "saída inesperada do rev-list"),
+    ("open, no task", "aberto, sem tarefa"),
+    ("working", "trabalhando"),
     // list + help
     ("+ new worktree", "+ nova worktree"),
     ("menu", "menu"),
-    ("focus", "entra"),
     ("new", "nova"),
     ("shell", "shell"),
-    ("delete", "deleta"),
     ("detach", "sai"),
     ("quit all", "encerra tudo"),
+    ("new agent", "novo agente"),
+    ("exited", "encerrado"),
+    ("{}/{} agents", "{}/{} agentes"),
     // menu
-    ("Enter claude", "Entrar no claude"),
+    ("Enter {}", "Entrar no {}"),
+    ("New agent (in parallel)", "Novo agente (em paralelo)"),
+    ("Close {}", "Fechar {}"),
     ("Open shell", "Abrir shell"),
     ("Open in IDE", "Abrir na IDE"),
     ("Pull (origin)", "Pull (origin)"),
     ("Fetch", "Fetch"),
-    ("Restart claude", "Reiniciar claude"),
+    ("Restart {}", "Reiniciar {}"),
     ("Copy path", "Copiar caminho"),
-    ("Open in Finder", "Abrir no Finder"),
+    ("Open in file manager", "Abrir no gerenciador de arquivos"),
     ("Delete worktree", "Deletar worktree"),
     // prompts
     ("new worktree: branch", "nova worktree: branch"),
-    ("enter ok · esc cancels", "enter ok · esc cancela"),
-    ("{} from", "{} a partir de"),
-    ("↑↓ enter · type filters · esc", "↑↓ enter · digite filtra"),
+    ("↑↓ enter · type to filter · esc cancels", "↑↓ enter · digite para filtrar · esc cancela"),
     ("delete {}?", "deletar {}?"),
-    ("y yes · any other key no", "y sim · qualquer tecla não"),
-    ("{} has uncommitted changes!", "{} tem mudanças não commitadas!"),
-    ("D forces · any other key cancels", "D força · qualquer tecla cancela"),
     ("delete branch {} too?", "apagar branch {} também?"),
-    ("y yes · D forces · other no", "y sim · D força · outra não"),
-    ("quit ALL sessions (claudes)?", "encerrar TODAS as sessões (claudes)?"),
+    ("close {} in {}? it is still running", "fechar {} em {}? ainda está rodando"),
     // messages
     (
         "prunable worktree: the folder no longer exists (d to remove)",
@@ -116,7 +139,9 @@ pub const PT_BR: &[(&str, &str)] = &[
         "o repositório ainda não tem commits. Faça o primeiro commit antes de criar worktrees.",
     ),
     ("opening {} in the IDE…", "abrindo {} na IDE…"),
-    ("claude restarted in {}", "claude reiniciado em {}"),
+    ("{} restarted in {}", "{} reiniciado em {}"),
+    ("{} started in {}", "{} iniciado em {}"),
+    ("{} closed in {}", "{} fechado em {}"),
     ("path copied", "caminho copiado"),
     ("the main worktree can't be deleted", "a worktree principal não pode ser deletada"),
     ("invalid branch name: '{}'", "nome de branch inválido: '{}'"),
@@ -135,16 +160,98 @@ pub const PT_BR: &[(&str, &str)] = &[
     ("pane not found", "pane não encontrado"),
     ("list (tui) pane not found in the session", "pane da lista (tui) não encontrado na sessão"),
     ("couldn't open the IDE ({})", "não consegui abrir a IDE ({})"),
-    ("pbcopy not available", "pbcopy não disponível"),
-    ("couldn't open Finder", "não consegui abrir o Finder"),
+    ("couldn't copy to the clipboard", "não consegui copiar para a área de transferência"),
+    ("couldn't open the file manager ({})", "não consegui abrir o gerenciador de arquivos ({})"),
     ("invalid config.toml", "config.toml inválido"),
     ("reading {}", "lendo {}"),
     ("treex needs tmux. Install it with: brew install tmux", "o treex precisa do tmux. Instale com: brew install tmux"),
+    (
+        "treex needs tmux 3.2+. Install it with your package manager, e.g.: sudo apt install tmux",
+        "o treex precisa do tmux 3.2+. Instale com o gerenciador de pacotes, por exemplo: sudo apt install tmux",
+    ),
     ("missing --pane", "sem --pane"),
     ("failed to start tmux", "falha ao iniciar o tmux"),
     ("--inner must run inside tmux; just run `treex`", "--inner precisa rodar dentro do tmux; rode só `treex`"),
+    // self-update
+    ("updating treex {} → {}…", "atualizando o treex {} → {}…"),
+    (
+        "couldn't update ({}). Opening {}; auto_update = false in config.toml turns this off",
+        "não consegui atualizar ({}). Abrindo a {}; auto_update = false no config.toml desliga isso",
+    ),
+    ("no permission to write in {}", "sem permissão para escrever em {}"),
     // tmux status bar
-    ("Tab focus · C-q list · C-t claude⇄shell", "Tab entra · C-q lista · C-t claude⇄shell"),
+    // filter, help, waiting agents, confirmations
+    ("C-q list", "C-q lista"),
+    ("C-q list · C-t claude⇄shell", "C-q lista · C-t claude⇄shell"),
+    ("D deletes anyway · esc cancels", "D deleta mesmo assim · esc cancela"),
+    ("actions menu", "menu de ações"),
+    ("ahead / behind base", "à frente / atrás da base"),
+    ("ahead / behind origin", "à frente / atrás do origin"),
+    ("any key closes", "qualquer tecla fecha"),
+    ("asks you", "faz uma pergunta"),
+    ("base branch", "branch de origem"),
+    ("blocked, needs you", "parado, precisa de você"),
+    (
+        "branch not on origin yet: push it first",
+        "a branch ainda não está no origin: faça push antes",
+    ),
+    ("changed files", "arquivos alterados"),
+    ("claude / shell", "claude / shell"),
+    ("claude sessions that will be closed: {}", "sessões do claude que serão fechadas: {}"),
+    ("claudes that will be closed: {}", "claudes que serão fechados: {}"),
+    ("claudes working, will be stopped: {}", "claudes trabalhando, serão interrompidos: {}"),
+    ("commits on no branch, lost: {}", "commits sem branch, perdidos: {}"),
+    (
+        "couldn't reach origin: check your network and credentials",
+        "não consegui acessar o origin: confira a rede e as credenciais",
+    ),
+    ("detach, keep running", "sai, tudo continua"),
+    (
+        "diverged from the remote: merge or rebase in the shell (s)",
+        "divergiu do remoto: faça merge ou rebase no shell (s)",
+    ),
+    ("enter claude", "entra no claude"),
+    ("enter keeps · esc clears", "enter mantém · esc limpa"),
+    ("enter next · esc cancels", "enter avança · esc cancela"),
+    ("enter starts claude", "enter inicia o claude"),
+    ("exited · R restarts", "encerrado · R reinicia"),
+    ("filter", "filtra"),
+    ("filter list", "filtra a lista"),
+    ("finished", "terminou"),
+    ("finished, not seen", "terminou, não visto"),
+    ("folder missing", "pasta sumiu"),
+    ("help", "ajuda"),
+    ("hit an error", "deu erro"),
+    ("keys", "teclas"),
+    ("last used pane", "último painel usado"),
+    (
+        "local changes would be overwritten: commit them first",
+        "mudanças locais seriam sobrescritas: faça commit antes",
+    ),
+    ("needs permission", "pede permissão"),
+    ("new / close agent", "novo / fecha agente"),
+    ("next waiting", "próximo que espera"),
+    ("no branch", "sem branch"),
+    ("no claude running", "sem claude rodando"),
+    ("no worktree matches", "nenhuma worktree encontrada com esse filtro"),
+    ("on the right", "no painel direito"),
+    ("primary", "principal"),
+    ("quit everything?", "encerrar tudo?"),
+    ("refresh", "atualiza"),
+    ("same, anywhere", "idem, de qualquer lugar"),
+    ("shell open", "shell aberto"),
+    ("states", "estados"),
+    ("this repository has no 'origin' remote", "este repositório não tem o remote 'origin'"),
+    ("uncommitted files lost: {}", "arquivos não commitados perdidos: {}"),
+    ("y closes · esc cancels", "y fecha · esc cancela"),
+    ("y deletes · D forces · esc keeps", "y apaga · D força · esc mantém"),
+    ("y deletes · esc cancels", "y deleta · esc cancela"),
+    ("y quits · esc cancels", "y encerra · esc cancela"),
+    ("{} goes", "{} vai"),
+    (
+        "{} is locked. Run `git worktree unlock` first",
+        "{} está travada. Rode `git worktree unlock` antes",
+    ),
 ];
 
 #[cfg(test)]
@@ -194,6 +301,8 @@ mod tests {
             include_str!("launch.rs"),
             include_str!("config.rs"),
             include_str!("workspace.rs"),
+            include_str!("hooks.rs"),
+            include_str!("update.rs"),
         ];
         let mut missing = Vec::new();
         let mut found = 0;
