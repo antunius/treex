@@ -75,7 +75,7 @@ On the first run, `treex` asks which language you want (English or Português). 
 
 ### In the list (left)
 
-The **`+ new worktree`** item sits at the top of the list. Press Enter on it or click it to create a worktree: you type the branch name, then the base, which defaults to `main`.
+The **`+ new worktree`** item sits at the top of the list. Press Enter on it or click it to create a worktree: you type the branch name, then pick the base from the list of local and remote branches (`main` comes first). Use ↑/↓ and Enter or click; typing filters the list, and a tag or commit works too.
 
 **Enter** goes straight to the worktree's claude, starting it if needed. With the mouse, the first click selects and the second one enters. Moving through the list never starts a claude: the right pane only follows worktrees that already have one open.
 

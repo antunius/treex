@@ -1,4 +1,4 @@
-use crate::app::{Agent, App, Entry, MenuItem, Mode, Row, item_top, menu_items, menu_rows};
+use crate::app::{Agent, App, Entry, MenuItem, Mode, Row, base_options, item_top, menu_items, menu_rows};
 use crate::hooks::{ClaudeState, now_secs};
 use crate::tmux::Kind;
 use crate::tr;
@@ -20,7 +20,7 @@ const MAX_MSG_LINES: usize = 6;
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let width = area.width as usize;
-    let bottom = bottom_lines(app, width);
+    let bottom = bottom_lines(app, width, area.height);
     let msg = message_lines(app, width);
     // the first thing to go on a short screen
     let details_h = if matches!(app.mode, Mode::Normal) && app.selected().is_some() && area.height >= 18 { 3 } else { 0 };
@@ -45,6 +45,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match app.mode.clone() {
         Mode::Menu { wt, agent, has_agent, sel } => draw_menu(f, app, &wt, agent, has_agent, sel),
         Mode::Help => draw_help(f, app.cfg.jump_key()),
+        Mode::NewBase { input, branches, sel, .. } => {
+            let (offset, visible) = base_window(base_options(&branches, &input).len(), sel, area.height);
+            // + 1: the title rule
+            let y = bottom_area.y + 1 + BASE_OPTIONS_LINE as u16;
+            app.base_area = Rect { y, height: visible as u16, ..bottom_area };
+            app.base_offset = offset;
+        }
         _ => {}
     }
 }
@@ -427,13 +434,23 @@ impl Bottom {
     }
 }
 
-fn bottom_lines(app: &App, width: usize) -> Bottom {
+fn bottom_lines(app: &App, width: usize, height: u16) -> Bottom {
     match &app.mode {
         Mode::Normal | Mode::Menu { .. } | Mode::Help => Bottom { title: None, lines: key_hints() },
         Mode::Filter => input(tr!("filter"), None, &app.filter, tr!("enter keeps · esc clears"), width),
         Mode::NewBranch(text) => input(tr!("new worktree: branch"), None, text, tr!("enter next · esc cancels"), width),
-        Mode::NewBase { branch, input: text } => {
-            input(tr!("base branch"), Some(branch), text, tr!("enter creates · esc cancels"), width)
+        Mode::NewBase { branch, input: text, branches, sel } => {
+            let hint = tr!("↑↓ enter · type to filter · esc cancels");
+            let mut bottom = input(tr!("base branch"), Some(branch), text, hint, width);
+            let options = base_options(branches, text);
+            let rows = options.iter().enumerate().map(|(i, b)| {
+                let name = truncate_middle(b, width.saturating_sub(2));
+                if i == *sel { Line::styled(format!("▶ {name}"), SELECTED) } else { Line::raw(format!("  {name}")) }
+            });
+            let (offset, visible) = base_window(options.len(), *sel, height);
+            let at = BASE_OPTIONS_LINE;
+            bottom.lines.splice(at..at, rows.skip(offset).take(visible));
+            bottom
         }
         Mode::ConfirmDelete { wt, risks, force } => {
             let hint = if *force { tr!("D deletes anyway · esc cancels") } else { tr!("y deletes · esc cancels") };
@@ -454,6 +471,17 @@ fn bottom_lines(app: &App, width: usize) -> Bottom {
             confirm(tr!("quit everything?"), &risks, tr!("y quits · esc cancels"), width)
         }
     }
+}
+
+/// The base picker's options go below the new branch's name and the typed text.
+const BASE_OPTIONS_LINE: usize = 2;
+
+/// (first visible option, how many are visible) in the base picker, which leaves about a third
+/// of the screen to the worktree list.
+fn base_window(options: usize, sel: usize, height: u16) -> (usize, usize) {
+    // title, branch, input and up to two lines of hint
+    let visible = options.min((height as usize * 2 / 3).saturating_sub(5).max(1));
+    ((sel + 1).saturating_sub(visible), visible)
 }
 
 fn key_hints() -> Vec<Line<'static>> {

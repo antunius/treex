@@ -206,13 +206,26 @@ pub fn row_at(y: u16, area: Rect, offset: usize, heights: &[u16]) -> Option<usiz
     None
 }
 
+/// Bases offered while `input` is typed: the branches containing it (ignoring case), then the
+/// text itself, so a tag or commit can still be used.
+pub fn base_options(branches: &[String], input: &str) -> Vec<String> {
+    let typed = input.trim();
+    let needle = typed.to_lowercase();
+    let mut v: Vec<String> = branches.iter().filter(|b| b.to_lowercase().contains(&needle)).cloned().collect();
+    if !typed.is_empty() && !v.iter().any(|b| b == typed) {
+        v.push(typed.to_string());
+    }
+    v
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
     Normal,
     /// `agent`: the agent its claude items act on; `has_agent`: that agent exists.
     Menu { wt: Worktree, agent: Kind, has_agent: bool, sel: usize },
     NewBranch(String),
-    NewBase { branch: String, input: String },
+    /// Pick the base for `branch`: `input` filters `branches`, `sel` indexes `base_options`.
+    NewBase { branch: String, input: String, branches: Vec<String>, sel: usize },
     /// `risks`: what goes away with the worktree. `force`: it has uncommitted changes.
     ConfirmDelete { wt: Worktree, risks: Vec<String>, force: bool },
     ConfirmBranch(String),
@@ -246,6 +259,9 @@ pub struct App {
     /// Height of each list item; filled in by ui::draw.
     pub heights: Vec<u16>,
     pub menu_area: Option<Rect>,
+    /// Base branch picker: where its options were drawn, and the first one visible.
+    pub base_area: Rect,
+    pub base_offset: usize,
     pub menu_rows: Vec<Option<MenuItem>>,
     last_kind: HashMap<PathBuf, Kind>,
     pending_show: Option<Instant>,
@@ -289,6 +305,8 @@ impl App {
             list_area: Rect::default(),
             heights: Vec::new(),
             menu_area: None,
+            base_area: Rect::default(),
+            base_offset: 0,
             menu_rows: Vec::new(),
             last_kind: HashMap::new(),
             pending_show: None,
@@ -900,6 +918,19 @@ impl App {
                     }
                 }
             }
+            (Mode::NewBase { branch, input, branches, .. }, MouseEventKind::Down(MouseButton::Left)) => {
+                let a = self.base_area;
+                if ev.row >= a.y && ev.row < a.y + a.height {
+                    let i = self.base_offset + (ev.row - a.y) as usize;
+                    if let Some(base) = base_options(branches, input).get(i) {
+                        let branch = branch.clone();
+                        self.mode = Mode::Normal;
+                        self.create(&branch, base);
+                    }
+                }
+            }
+            (Mode::NewBase { .. }, MouseEventKind::ScrollDown) => self.on_key(KeyCode::Down.into()),
+            (Mode::NewBase { .. }, MouseEventKind::ScrollUp) => self.on_key(KeyCode::Up.into()),
             (Mode::Normal, MouseEventKind::ScrollDown) => self.move_by(1),
             (Mode::Normal, MouseEventKind::ScrollUp) => self.move_by(-1),
             _ => {}
@@ -941,7 +972,8 @@ impl App {
                         Mode::NewBranch(input)
                     } else {
                         let base = git::default_branch(&self.root);
-                        Mode::NewBase { branch: b, input: base }
+                        let branches = git::base_branches(&self.root, &base);
+                        Mode::NewBase { branch: b, input: String::new(), branches, sel: 0 }
                     }
                 }
                 KeyCode::Backspace => {
@@ -954,22 +986,29 @@ impl App {
                 }
                 _ => Mode::NewBranch(input),
             },
-            Mode::NewBase { branch, mut input } => match key.code {
-                KeyCode::Esc => Mode::Normal,
-                KeyCode::Enter => {
-                    self.create(&branch, input.trim());
-                    Mode::Normal
+            Mode::NewBase { branch, mut input, branches, sel } => {
+                // never empty: no match still offers the typed text
+                let options = base_options(&branches, &input);
+                let n = options.len();
+                match key.code {
+                    KeyCode::Esc => Mode::Normal,
+                    KeyCode::Enter => {
+                        self.create(&branch, &options[sel.min(n - 1)]);
+                        Mode::Normal
+                    }
+                    KeyCode::Down => Mode::NewBase { branch, input, branches, sel: (sel + 1) % n },
+                    KeyCode::Up => Mode::NewBase { branch, input, branches, sel: (sel + n - 1) % n },
+                    KeyCode::Backspace => {
+                        input.pop();
+                        Mode::NewBase { branch, input, branches, sel: 0 }
+                    }
+                    KeyCode::Char(c) => {
+                        input.push(c);
+                        Mode::NewBase { branch, input, branches, sel: 0 }
+                    }
+                    _ => Mode::NewBase { branch, input, branches, sel },
                 }
-                KeyCode::Backspace => {
-                    input.pop();
-                    Mode::NewBase { branch, input }
-                }
-                KeyCode::Char(c) => {
-                    input.push(c);
-                    Mode::NewBase { branch, input }
-                }
-                _ => Mode::NewBase { branch, input },
-            },
+            }
             Mode::ConfirmDelete { wt, risks, force } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('s') if !force => self.delete(&wt, false),
                 KeyCode::Char('D') if force => self.delete(&wt, true),
@@ -1091,7 +1130,6 @@ impl App {
         if dir.exists() {
             return self.error(tr!("already exists: {}", dir.display()));
         }
-        let base = if base.is_empty() { "HEAD" } else { base };
         if let Err(e) = git::add_worktree(&self.root, &dir, branch, base) {
             return self.error(e);
         }
@@ -1193,6 +1231,15 @@ mod tests {
             agents: agents.iter().map(|n| Agent { kind: Kind::Claude(*n), running: true, title: String::new(), state: None, state_at: None, note: String::new(), pane: String::new() }).collect(),
             shell: false,
         }
+    }
+
+    #[test]
+    fn base_options_filter_and_keep_typed_text() {
+        let b: Vec<String> = ["main", "feat/Login", "origin/main"].map(String::from).to_vec();
+        assert_eq!(base_options(&b, ""), b);
+        assert_eq!(base_options(&b, "login"), ["feat/Login", "login"]);
+        assert_eq!(base_options(&b, "main"), ["main", "origin/main"]);
+        assert_eq!(base_options(&b, " v1.0 "), ["v1.0"]);
     }
 
     #[test]

@@ -268,6 +268,33 @@ pub fn valid_branch_name(root: &Path, branch: &str) -> bool {
     !branch.trim().is_empty() && git(root, &["check-ref-format", "--branch", branch]).is_ok()
 }
 
+/// Branches offered as a base: `default` first, then local ones, then remote ones,
+/// each group by most recent commit.
+pub fn base_branches(root: &Path, default: &str) -> Vec<String> {
+    let args = ["for-each-ref", "--sort=-committerdate", "--format=%(refname)%09%(symref)", "refs/heads", "refs/remotes"];
+    let (local, remote) = parse_branches(&git(root, &args).unwrap_or_default());
+    let rest = local.into_iter().chain(remote).filter(|b| b != default);
+    std::iter::once(default.to_string()).chain(rest).collect()
+}
+
+/// Split `refname<TAB>symref` lines into (local, remote) short names, skipping
+/// symbolic refs such as `origin/HEAD`.
+fn parse_branches(out: &str) -> (Vec<String>, Vec<String>) {
+    let (mut local, mut remote) = (Vec::new(), Vec::new());
+    for line in out.lines() {
+        let (name, symref) = line.split_once('\t').unwrap_or((line, ""));
+        if !symref.is_empty() {
+            continue;
+        }
+        if let Some(b) = name.strip_prefix("refs/heads/") {
+            local.push(b.to_string());
+        } else if let Some(b) = name.strip_prefix("refs/remotes/") {
+            remote.push(b.to_string());
+        }
+    }
+    (local, remote)
+}
+
 /// Create a worktree at `dir`. Checks out `branch` if it exists, otherwise creates it from `base`.
 pub fn add_worktree(root: &Path, dir: &Path, branch: &str, base: &str) -> Result<()> {
     if let Some(parent) = dir.parent() {
@@ -277,7 +304,14 @@ pub fn add_worktree(root: &Path, dir: &Path, branch: &str, base: &str) -> Result
     if branch_exists(root, branch) {
         git(root, &["worktree", "add", &dir_s, branch])?;
     } else {
-        git(root, &["worktree", "add", "-b", branch, &dir_s, base])?;
+        let mut args = vec!["worktree", "add"];
+        // Starting `feat` from `origin/main` must not make it track (and pull from) origin/main;
+        // `feat` from `origin/feat` should track it.
+        if base.split_once('/').is_none_or(|(_, b)| b != branch) {
+            args.push("--no-track");
+        }
+        args.extend(["-b", branch, &dir_s, base]);
+        git(root, &args)?;
         // remembered for the ahead/behind counts against the base
         if base != "HEAD" {
             let _ = set_base(root, branch, base);
@@ -366,5 +400,14 @@ worktree /lk\nHEAD eee\nbranch refs/heads/lk\nlocked on usb disk\n";
         );
         assert_eq!(s, Status { changed: 2, ahead: 2, behind: 1, ..Status::default() });
         assert_eq!(parse_status("# branch.head main\n"), Status::default());
+    }
+
+    #[test]
+    fn parses_branches_and_skips_symbolic_refs() {
+        let (local, remote) = parse_branches(
+            "refs/remotes/origin/HEAD\trefs/remotes/origin/main\nrefs/remotes/origin/main\t\nrefs/heads/feat/x\t\n",
+        );
+        assert_eq!(local, ["feat/x"]);
+        assert_eq!(remote, ["origin/main"]);
     }
 }

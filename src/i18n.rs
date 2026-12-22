@@ -125,7 +125,7 @@ pub const PT_BR: &[(&str, &str)] = &[
     ("Delete worktree", "Deletar worktree"),
     // prompts
     ("new worktree: branch", "nova worktree: branch"),
-    ("enter creates · esc cancels", "enter cria · esc cancela"),
+    ("↑↓ enter · type to filter · esc cancels", "↑↓ enter · digite para filtrar · esc cancela"),
     ("delete {}?", "deletar {}?"),
     ("delete branch {} too?", "apagar branch {} também?"),
     ("close {} in {}? it is still running", "fechar {} em {}? ainda está rodando"),

@@ -75,7 +75,7 @@ Na primeira execução, o `treex` pergunta o idioma (English ou Português). Rod
 
 ### Na lista (esquerda)
 
-No topo da lista fica o item **`+ nova worktree`**: Enter ou clique nele cria uma worktree nova (nome da branch e depois a base, que vem com `main`).
+No topo da lista fica o item **`+ nova worktree`**: Enter ou clique nele cria uma worktree nova. Digite o nome da branch e depois escolha a base na lista de branches locais e remotas (`main` vem primeiro). Use ↑/↓ e Enter ou clique; digitar filtra a lista, e também dá para usar uma tag ou commit.
 
 **Enter** entra direto no claude da worktree e o inicia se for preciso. Com o mouse, o primeiro clique seleciona e o segundo entra. Navegar pela lista nunca inicia um claude: o painel direito só acompanha worktrees que já têm um aberto.
 
