@@ -33,8 +33,10 @@ main() {
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
     echo "Downloading $url/$file"
-    curl -fsSL "$url/$file" -o "$tmp/$file" || fail "download failed"
-    curl -fsSL "$url/$file.sha256" -o "$tmp/$file.sha256" || fail "checksum download failed"
+    # Give up on a stalled connection: treex runs this script to update itself.
+    limits="--connect-timeout 10 --speed-limit 1 --speed-time 15"
+    curl -fsSL $limits "$url/$file" -o "$tmp/$file" || fail "download failed"
+    curl -fsSL $limits "$url/$file.sha256" -o "$tmp/$file.sha256" || fail "checksum download failed"
     (
         cd "$tmp"
         if command -v sha256sum >/dev/null 2>&1; then

@@ -61,6 +61,12 @@ cargo install --path .
 
 For an even shorter command, add an alias: `alias tx=treex`.
 
+### Updates
+
+Every time it opens, `treex` looks for a newer [release](https://github.com/antunius/treex/releases). If there is one, it downloads it, verifies the checksum, replaces its own binary and opens in the new version. Running claudes and shells are not touched; only the list restarts. Offline, or if GitHub takes more than 2 seconds to answer, it just opens.
+
+To skip it once, run `treex --no-update`. To turn it off, set `auto_update = false` in the [config](#config-configtreexconfigtoml). Builds inside `target/` never update themselves.
+
 ## Usage
 
 Run `treex` inside any git repository (or `treex --repo <path>`).
@@ -167,6 +173,7 @@ sidebar_width = 30
 show_last_text = true    # the line of what claude said or asked; false hides it
 bell = true              # ring when an agent starts to need you
 jump_key = "C-]"         # tmux key name, e.g. "M-n"
+auto_update = true       # install new releases when treex opens
 ```
 
 ### Language

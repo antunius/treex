@@ -35,6 +35,9 @@ bell = true
 
 # Global key that jumps to the claude waiting the longest (tmux key name)
 jump_key = "C-]"
+
+# Look for a new treex release every time it opens, and install it
+auto_update = true
 "#;
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -50,6 +53,7 @@ pub struct Config {
     pub show_last_text: bool,
     pub bell: bool,
     pub jump_key: String,
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -65,6 +69,7 @@ impl Default for Config {
             show_last_text: true,
             bell: true,
             jump_key: "C-]".into(),
+            auto_update: true,
         }
     }
 }
