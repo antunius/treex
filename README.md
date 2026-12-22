@@ -207,7 +207,7 @@ For debugging, `tmux -L treex attach` opens the session directly. The `TREEX_SOC
 ```sh
 cargo test     # unit + integration (git in a temp repo, tmux on an isolated socket)
 cargo clippy --all-targets -- -D warnings
-scripts/dist.sh   # on a Mac: release archives of every platform, in dist/
+scripts/dist.sh   # on a Mac: release archives of every platform, in dist/ (needs cargo-about)
 ```
 
 To release, set the version in `Cargo.toml` and push a matching tag (`v0.2.0`). GitHub Actions runs the tests on macOS and Linux, builds the binaries and publishes them.
@@ -216,4 +216,4 @@ Translations live in `src/i18n.rs`. The English text is the key, and a test fail
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The release archives include the licenses of the dependencies in `THIRD-PARTY-LICENSES`.

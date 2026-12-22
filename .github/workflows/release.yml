@@ -22,6 +22,18 @@ jobs:
       - name: Check that the tag matches Cargo.toml
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - run: rustup toolchain install 1.85 --profile minimal && rustup default 1.85
+      - name: Install cargo-about
+        run: |
+          file="cargo-about-$VERSION-aarch64-apple-darwin.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/EmbarkStudios/cargo-about/releases/download/$VERSION/$file"
+          echo "$SHA256  $file" | shasum -a 256 -c
+          mkdir cargo-about
+          tar -xzf "$file" -C cargo-about --strip-components 1
+          echo "$RUNNER_TEMP/cargo-about" >> "$GITHUB_PATH"
+        env:
+          VERSION: 0.9.3
+          SHA256: 45520df8680978a6e7c4023ace0e3f311c73efc208cd68e5a7f4ed4822fa0349
       - run: scripts/dist.sh
       - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
         env:

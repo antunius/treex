@@ -207,7 +207,7 @@ Para debug, `tmux -L treex attach` acessa a sessão diretamente. As variáveis d
 ```sh
 cargo test     # unit + integração (git em repositório temporário e tmux num socket isolado)
 cargo clippy --all-targets -- -D warnings
-scripts/dist.sh   # em um Mac: pacotes de release de todas as plataformas, em dist/
+scripts/dist.sh   # em um Mac: pacotes de release de todas as plataformas, em dist/ (precisa do cargo-about)
 ```
 
 Para lançar uma versão, ajuste a versão no `Cargo.toml` e faça push de uma tag igual (`v0.2.0`). O GitHub Actions roda os testes no macOS e no Linux, gera os binários e os publica.
@@ -216,4 +216,4 @@ As traduções ficam em `src/i18n.rs`. O texto em inglês é a chave, e um teste
 
 ## Licença
 
-[MIT](LICENSE)
+[MIT](LICENSE). Os pacotes de release incluem as licenças das dependências em `THIRD-PARTY-LICENSES`.
