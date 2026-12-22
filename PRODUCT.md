@@ -6,7 +6,7 @@
 
 terminal
 
-(A TUI inside tmux on macOS and Linux. None of the standard values web, ios, android or adaptive applies.)
+(A TUI inside tmux on macOS, Linux and Windows (through WSL). None of the standard values web, ios, android or adaptive applies.)
 
 ## Users
 Developers who already use Claude Code. They know `claude`, but may not know git worktrees or tmux well. They typically keep 2 to 4 agents open at once in a repository.

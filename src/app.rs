@@ -112,7 +112,7 @@ pub enum MenuItem {
     Fetch,
     RestartClaude,
     CopyPath,
-    Finder,
+    FileManager,
     Delete,
 }
 
@@ -128,7 +128,7 @@ impl MenuItem {
             MenuItem::Fetch => 'f',
             MenuItem::RestartClaude => 'R',
             MenuItem::CopyPath => 'y',
-            MenuItem::Finder => 'F',
+            MenuItem::FileManager => 'F',
             MenuItem::Delete => 'd',
         }
     }
@@ -144,7 +144,7 @@ impl MenuItem {
             MenuItem::Fetch => tr!("Fetch"),
             MenuItem::RestartClaude => tr!("Restart {}", agent.label()),
             MenuItem::CopyPath => tr!("Copy path"),
-            MenuItem::Finder => tr!("Open in Finder"),
+            MenuItem::FileManager => tr!("Open in file manager"),
             MenuItem::Delete => tr!("Delete worktree"),
         }
     }
@@ -160,7 +160,7 @@ pub fn menu_items(wt: &Worktree, has_agent: bool) -> Vec<MenuItem> {
     if has_agent {
         v.push(CloseAgent);
     }
-    v.extend([Pull, Fetch, CopyPath, Finder]);
+    v.extend([Pull, Fetch, CopyPath, FileManager]);
     if !wt.is_main {
         v.push(Delete);
     }
@@ -835,12 +835,12 @@ impl App {
                 }
                 Err(e) => self.error(e),
             },
-            MenuItem::CopyPath => match launch::copy_to_clipboard(&wt.path.to_string_lossy()) {
+            MenuItem::CopyPath => match launch::copy_to_clipboard(&wt.path.to_string_lossy(), &self.ws.tmux) {
                 Ok(()) => self.info(tr!("path copied")),
                 Err(e) => self.error(e),
             },
-            MenuItem::Finder => {
-                if let Err(e) = launch::open_finder(&wt.path) {
+            MenuItem::FileManager => {
+                if let Err(e) = launch::open_file_manager(&wt.path) {
                     self.error(e);
                 }
             }

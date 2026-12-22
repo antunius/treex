@@ -35,10 +35,25 @@ A T-Rex's arms are too short to type much, so it puts several agents to work ins
 
 ## Install
 
-Requirements: macOS or Linux, [tmux](https://github.com/tmux/tmux) 3.2+, Rust 1.85+, and [Claude Code](https://claude.com/claude-code) (`claude`) on your PATH.
+Requirements: [tmux](https://github.com/tmux/tmux) 3.2+, git, and [Claude Code](https://claude.com/claude-code) (`claude`) on your PATH.
+
+| platform | binary | tmux |
+|---|---|---|
+| macOS (Apple Silicon and Intel) | yes | `brew install tmux` |
+| Linux (x86_64 and arm64, any distro) | yes, static | `sudo apt install tmux`, or your distro's package manager |
+| Windows 10/11 | through [WSL](https://learn.microsoft.com/windows/wsl/install), using the Linux binary | inside WSL: `sudo apt install tmux` |
+
+There is no native Windows version, because tmux doesn't run there. In WSL, install git and `claude` inside it too.
+
+Install the latest [release](https://github.com/antunius/treex/releases) into `~/.local/bin`:
 
 ```sh
-brew install tmux
+curl -fsSL https://raw.githubusercontent.com/antunius/treex/main/install.sh | sh
+```
+
+Or build it with Rust 1.85+:
+
+```sh
 cargo install --git https://github.com/antunius/treex
 # or, from a clone:
 cargo install --path .
@@ -70,8 +85,8 @@ Press **`m`** (or right-click) to open the **action menu**:
 | `p` | pull (`--ff-only`, from the upstream or `origin <branch>`), runs in the background |
 | `f` | fetch from origin, also in the background |
 | `R` | restart the agent from scratch; the shell and the other agents are left alone |
-| `y` | copy the worktree path |
-| `F` | open in Finder |
+| `y` | copy the worktree path (see [Platform notes](#platform-notes)) |
+| `F` | open in the file manager (Finder, Explorer in WSL, or `xdg-open`) |
 | `d` | delete the worktree (not offered for the main one); lists what would be lost first |
 
 Inside the menu, use ↑/↓ and Enter, press the item's letter, or click. Esc or a click outside closes it. The menu letters also work straight from the list.
@@ -164,6 +179,11 @@ The UI is in English by default. To switch it to Brazilian Portuguese, either:
 
 The tmux status bar picks the language up when the session starts.
 
+### Platform notes
+
+- **Clipboard:** `y` uses `pbcopy` on macOS, `clip.exe` in WSL, and `wl-copy`, `xclip` or `xsel` on Linux. Without any of them, for example over SSH, tmux asks your terminal to copy (OSC 52), which the terminal has to support.
+- **IntelliJ on Linux and WSL:** `treex` looks for `idea` (the JetBrains Toolbox script), the snap commands and `idea.sh` on your PATH. For anything else, set `ide` to your own command.
+
 ## How it works
 
 - **Its own tmux server:** `treex` uses a dedicated socket (`tmux -L treex`), so it never touches your own tmux. Each repository gets a `treex-<repo>` session.
@@ -180,7 +200,10 @@ For debugging, `tmux -L treex attach` opens the session directly. The `TREEX_SOC
 ```sh
 cargo test     # unit + integration (git in a temp repo, tmux on an isolated socket)
 cargo clippy --all-targets -- -D warnings
+scripts/dist.sh   # on a Mac: release archives of every platform, in dist/
 ```
+
+To release, set the version in `Cargo.toml` and push a matching tag (`v0.2.0`). GitHub Actions runs the tests on macOS and Linux, builds the binaries and publishes them.
 
 Translations live in `src/i18n.rs`. The English text is the key, and a test fails if any `tr!("…")` string is missing its pt-BR entry.
 

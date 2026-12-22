@@ -1,3 +1,6 @@
+#[cfg(not(unix))]
+compile_error!("treex needs tmux, which doesn't run on native Windows: build and run it inside WSL");
+
 pub mod app;
 pub mod config;
 pub mod git;

@@ -55,7 +55,7 @@ impl Workspace {
             // When claude exits, mark the pane (so the list can tell it stopped) and keep a
             // login shell in it instead of closing it.
             Kind::Claude(_) => Some(format!(
-                "{}; tmux set-option -p -t \"$TMUX_PANE\" @treex_exited 1 2>/dev/null; exec \"${{SHELL:-/bin/zsh}}\" -l",
+                "{}; tmux set-option -p -t \"$TMUX_PANE\" @treex_exited 1 2>/dev/null; exec \"${{SHELL:-/bin/sh}}\" -l",
                 self.claude_cmd
             )),
             _ => None,
