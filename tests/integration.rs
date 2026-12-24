@@ -562,3 +562,64 @@ fn update_replaces_the_binary_only_when_the_checksum_matches() {
     assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old\n");
     assert_eq!(std::fs::read_dir(tmp.path().join("bin")).unwrap().count(), 1, "leftovers");
 }
+
+#[test]
+fn agents_can_be_renamed_and_closed_from_the_list() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use treex::app::{App, Entry, Mode};
+    if !treex::tmux::installed() {
+        return;
+    }
+    let (_tmp, repo) = temp_repo();
+    let t = Tmux::new(format!("treex-test-rename-{}", std::process::id()));
+    let tui = t
+        .run(&["new-session", "-d", "-s", "r", "-x", "120", "-y", "30", "-P", "-F", "#{pane_id}", "sleep 600"])
+        .unwrap();
+    t.set_pane_option(&tui, "@treex_kind", "tui").unwrap();
+    let ws = Workspace { tmux: t.clone(), session: "r".into(), tui_pane: tui, sidebar_width: 30, claude_cmd: "sleep 600".into() };
+    let result = std::panic::catch_unwind(|| {
+        ws.show(&repo, "main", Kind::Claude(1)).unwrap();
+        ws.new_agent(&repo, "main").unwrap();
+        ws.show(&repo, "main", Kind::Claude(2)).unwrap();
+        let mut app = App::new(Config::default(), repo.clone(), ws.clone());
+        assert_eq!(app.selected_entry(), Entry::Agent(0, Kind::Claude(2)));
+        let press = |app: &mut App, c: KeyCode| app.on_key(KeyEvent::new(c, KeyModifiers::NONE));
+        let name = || ws.find_pane(&repo, Kind::Claude(2)).unwrap().unwrap().name;
+        let current = || t.run(&["show-options", "-v", "-t", "r", "@treex_current"]).unwrap();
+
+        // letters that are shortcuts elsewhere are plain text here
+        press(&mut app, KeyCode::Char('e'));
+        for c in "fix #1 q;".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(name(), "fix #1 q");
+        assert_eq!(current(), "main · fix ##1 q");
+        assert_eq!(app.agent_label(&repo, Kind::Claude(2)), "fix #1 q");
+        assert_eq!(app.agent_label(&repo, Kind::Claude(1)), "claude");
+
+        // esc keeps the name, and so does a restart
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(&app.mode, Mode::Rename { input, .. } if input == "fix #1 q"));
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Esc);
+        ws.restart(&repo, "main", Kind::Claude(2)).unwrap();
+        assert_eq!(name(), "fix #1 q");
+
+        // an empty name brings the default back
+        press(&mut app, KeyCode::Char('e'));
+        for _ in 0..8 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((name().as_str(), current().as_str()), ("", "main · claude 2"));
+
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.mode, Mode::ConfirmClose(_, Kind::Claude(2))));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(ws.find_pane(&repo, Kind::Claude(2)).unwrap().is_none());
+        assert!(ws.find_pane(&repo, Kind::Claude(1)).unwrap().is_some());
+    });
+    let _ = t.run(&["kill-server"]);
+    result.unwrap();
+}

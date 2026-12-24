@@ -86,6 +86,7 @@ No topo da lista fica o item **`+ nova worktree`**: Enter ou clique nele cria um
 | `c` | entrar no claude (numa linha de agente: nesse agente) |
 | `s` | abrir o shell |
 | `a` | iniciar outro agente claude nesta worktree, rodando em paralelo |
+| `e` | renomear o agente; um nome vazio volta ao padrão |
 | `x` | fechar o agente (pergunta antes se ele ainda estiver rodando) |
 | `o` | abrir na IDE (padrão: IntelliJ) |
 | `p` | pull (`--ff-only`; usa o upstream ou `origin <branch>`), roda em background |
@@ -158,7 +159,7 @@ Quando a worktree tem dois ou mais agentes, cada um ganha uma linha própria aba
   └ ○ 3 encerrado ◀
 ```
 
-A linha mostra se o agente está rodando e o título que o claude deu ao terminal, que costuma ser a tarefa em andamento. Selecione uma linha para colocar aquele agente à direita. `c`, `R` e `x` agem sobre o agente selecionado ou, a partir da linha da worktree, sobre o último agente que você viu. Todos os agentes compartilham os arquivos da worktree, então dê a eles tarefas que não mexam no mesmo código.
+A linha mostra se o agente está rodando e o título que o claude deu ao terminal, que costuma ser a tarefa em andamento. Aperte `e` para dar um nome seu ao agente: ele aparece no lugar desse título e também no menu, nas confirmações, nos alertas e na barra de status. O nome continua depois de sair (detach) ou reiniciar o agente e some quando você o fecha. Selecione uma linha para colocar aquele agente à direita. `c`, `R`, `e` e `x` agem sobre o agente selecionado ou, a partir da linha da worktree, sobre o último agente que você viu. Todos os agentes compartilham os arquivos da worktree, então dê a eles tarefas que não mexam no mesmo código.
 
 ## Config — `~/.config/treex/config.toml`
 
@@ -195,7 +196,7 @@ A barra de status do tmux pega o idioma quando a sessão é criada.
 
 - **Servidor tmux próprio:** o `treex` usa um socket só dele (`tmux -L treex`), então não interfere no seu tmux. Cada repositório tem uma sessão `treex-<repo>`.
 - **Painéis por worktree:** cada worktree tem panes `claude` (um por agente) e um `shell`, todos em janelas escondidas. Ao selecionar uma worktree, o pane dela é trocado de lugar (`swap-pane`) com o que está no painel direito. Nenhum processo é reiniciado, só muda de lugar.
-- **Rótulos nos panes:** cada pane é marcado com as opções `@treex_kind`, `@treex_path` e `@treex_wt`, mais `@treex_agent` nos agentes a partir do 2. Por isso a TUI redescobre o estado ao ser reaberta.
+- **Rótulos nos panes:** cada pane é marcado com as opções `@treex_kind`, `@treex_path` e `@treex_wt`, mais `@treex_agent` nos agentes a partir do 2 e `@treex_name` nos renomeados. Por isso a TUI redescobre o estado ao ser reaberta.
 - **Status do claude:** o `treex` inicia o claude com `--settings ~/.config/treex/claude-hooks.json`. Esse arquivo adiciona hooks (`UserPromptSubmit`, `PermissionRequest`, `Stop`…) que rodam `treex --hook <estado>`, o que marca o próprio pane do claude com `@treex_state`, `@treex_state_at` e `@treex_note`. Nada sai do tmux nem é salvo em disco. Seus hooks em `~/.claude` continuam valendo.
 - **Base de cada worktree:** quando a worktree cria a branch, a base fica em `git config branch.<branch>.treexBase` e é usada no `↑↓`.
 - **Quando o claude encerra:** o pane se marca com `@treex_exited` e fica com um shell no diretório da worktree. Rode `claude` de novo ali (ele volta a aparecer como rodando) ou aperte `R`.
