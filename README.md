@@ -127,6 +127,16 @@ When an agent out of sight starts to need you, the terminal bell rings once and 
 
 The mouse works too: clicking a side moves the focus there.
 
+Each worktree has a small Claude that acts out its state:
+- running (orange): working.
+- jumping (red), with `?`: asks you something; with `!`: needs permission or hit an error.
+- standing (green), with `●`: done and you haven't looked yet.
+- asleep (dim), with a `z`: done or idle, already seen.
+- standing (dim blue): running without status (started before the hooks).
+- `○`: no claude, or claude stopped.
+
+With `mascot = false`, or a list narrower than 26 columns, worktrees show the small icons below instead. Agent rows always use them.
+
 List legend:
 - `⠹` (spinning, yellow): claude is working.
 - `!` (red): claude is blocked: it needs permission, asks you something or hit an error.
@@ -171,6 +181,7 @@ claude_hooks = true      # status hooks in claude (via --settings)
 worktrees_dir = ""       # empty = <repo-parent>/<repo>-wt/<branch>
 copy_files = [".env"]    # copied from the main repo into each new worktree
 sidebar_width = 30
+mascot = true            # animated Claude on each worktree; false = small icons
 show_last_text = true    # the line of what claude said or asked; false hides it
 bell = true              # ring when an agent starts to need you
 jump_key = "C-]"         # tmux key name, e.g. "M-n"

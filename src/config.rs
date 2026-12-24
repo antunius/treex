@@ -27,6 +27,9 @@ copy_files = [".env"]
 # Width (columns) of the worktree list on the left
 sidebar_width = 30
 
+# Draw an animated Claude next to each worktree; false = small icons
+mascot = true
+
 # Show a line of what claude said or asked under each worktree that waits for you
 show_last_text = true
 
@@ -50,6 +53,7 @@ pub struct Config {
     pub worktrees_dir: String,
     pub copy_files: Vec<String>,
     pub sidebar_width: u16,
+    pub mascot: bool,
     pub show_last_text: bool,
     pub bell: bool,
     pub jump_key: String,
@@ -66,6 +70,7 @@ impl Default for Config {
             worktrees_dir: String::new(),
             copy_files: vec![".env".into()],
             sidebar_width: 30,
+            mascot: true,
             show_last_text: true,
             bell: true,
             jump_key: "C-]".into(),
