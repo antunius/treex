@@ -1,5 +1,6 @@
 use crate::app::{Agent, App, Entry, MenuItem, Mode, Row, base_options, item_top, menu_items, menu_rows};
 use crate::hooks::{ClaudeState, now_secs};
+use crate::mascot::{self, Pose};
 use crate::tmux::Kind;
 use crate::tr;
 use crate::util::{ago, truncate, truncate_middle, wrap};
@@ -86,11 +87,24 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 /// Braille spinner frame, advancing every 100ms.
 fn spinner() -> &'static str {
     const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let ms = std::time::SystemTime::now()
+    FRAMES[(now_ms() / 100) as usize % FRAMES.len()]
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
-        .unwrap_or(0);
-    FRAMES[(ms / 100) as usize % FRAMES.len()]
+        .unwrap_or(0)
+}
+
+/// Whether worktree rows get the mascot instead of the one-column icon.
+fn with_mascot(app: &App, width: usize) -> bool {
+    app.cfg.mascot && width >= mascot::MIN_LIST_WIDTH
+}
+
+/// Columns before a worktree's name: the mascot, or the icon.
+fn gutter(app: &App, width: usize) -> usize {
+    if with_mascot(app, width) { mascot::WIDTH } else { 2 }
 }
 
 /// Icon for an agent (None = no agent running).
@@ -150,10 +164,10 @@ fn note_line(agent: &Agent, unseen: bool, indent: &str, width: usize) -> Option<
     Some(Line::styled(format!("{indent}{}", truncate(&note, room)), DIM))
 }
 
-/// Columns for a worktree's name: selection bar, icon, " ◀" and the age take the rest.
-fn name_room(is_shown: bool, age: &str, width: usize) -> usize {
+/// Columns for a worktree's name: selection bar, gutter, " ◀" and the age take the rest.
+fn name_room(gutter: usize, is_shown: bool, age: &str, width: usize) -> usize {
     let age = if age.is_empty() { 0 } else { age.chars().count() + 1 };
-    width.saturating_sub(3 + if is_shown { 2 } else { 0 } + age)
+    width.saturating_sub(1 + gutter + if is_shown { 2 } else { 0 } + age)
 }
 
 fn is_shown(app: &App, row: &Row) -> bool {
@@ -175,9 +189,14 @@ fn row_lines(app: &App, row: &Row, selected: bool, width: usize) -> Vec<Line<'st
         name_style = name_style.patch(SELECTED).bold();
     }
     let age = lead.and_then(state_age).map(ago).unwrap_or_default();
-    let (name, pad) = with_age(row.wt.name(), width.saturating_sub(if is_shown { 5 } else { 3 }), &age);
+    let (name, pad) = with_age(row.wt.name(), name_room(gutter(app, width), is_shown, "", width), &age);
+    let [icon1, icon2] = if with_mascot(app, width) {
+        mascot::spans(lead.and_then(|a| Pose::of(a.state, unseen)), now_ms())
+    } else {
+        [state_icon(lead, unseen), Span::raw("  ")]
+    };
     let line1 = Line::from(vec![
-        state_icon(lead, unseen),
+        icon1,
         Span::styled(name, name_style),
         Span::styled(if is_shown { " ◀" } else { "" }, ACCENT),
         Span::raw(pad),
@@ -226,7 +245,7 @@ fn row_lines(app: &App, row: &Row, selected: bool, width: usize) -> Vec<Line<'st
     if parts.is_empty() && selected && row.agents.is_empty() {
         parts.push(Span::styled(tr!("enter starts claude"), DIM));
     }
-    let mut line2 = vec![Span::raw("  ")];
+    let mut line2 = vec![icon2];
     for (i, p) in parts.into_iter().enumerate() {
         if i > 0 {
             line2.push(Span::raw(" "));
@@ -404,7 +423,7 @@ fn message_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let Some(row) = app.selected() else { return Vec::new() };
     let age = row.lead_agent().and_then(state_age).map(ago).unwrap_or_default();
     let name = row.wt.name();
-    if name.chars().count() <= name_room(is_shown(app, row), &age, width) {
+    if name.chars().count() <= name_room(gutter(app, width), is_shown(app, row), &age, width) {
         return Vec::new();
     }
     wrap(&name, width).into_iter().map(|l| Line::styled(l, DIM)).collect()

@@ -126,6 +126,16 @@ Quando um agente fora da vista passa a precisar de você, o terminal toca o bell
 
 O mouse funciona: clicar num lado muda o foco.
 
+Cada worktree tem um Claude pequeno que encena o estado dele:
+- correndo (laranja): trabalhando.
+- pulando (vermelho), com `?`: faz uma pergunta; com `!`: pede permissão ou deu erro.
+- de pé (verde), com `●`: terminou e você ainda não viu.
+- dormindo (apagado), com um `z`: terminou ou ocioso, já visto.
+- de pé (azul fraco): rodando sem status (aberto antes dos hooks).
+- `○`: sem claude, ou o claude parou.
+
+Com `mascot = false`, ou com a lista mais estreita que 26 colunas, as worktrees mostram os ícones pequenos abaixo. As linhas de agente sempre usam esses ícones.
+
 Legenda da lista:
 - `⠹` (girando, amarelo): o claude está trabalhando.
 - `!` (vermelho): o claude está parado: pede permissão, faz uma pergunta ou deu erro.
@@ -170,6 +180,7 @@ claude_hooks = true      # hooks de status no claude (via --settings)
 worktrees_dir = ""       # vazio = <pai-do-repo>/<repo>-wt/<branch>
 copy_files = [".env"]    # copiados do repo principal para cada nova worktree
 sidebar_width = 30
+mascot = true            # Claude animado em cada worktree; false = ícones pequenos
 show_last_text = true    # a linha do que o claude disse ou pediu; false esconde
 bell = true              # toca quando um agente passa a precisar de você
 jump_key = "C-]"         # nome de tecla do tmux, ex.: "M-n"

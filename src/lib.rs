@@ -7,6 +7,7 @@ pub mod git;
 pub mod hooks;
 pub mod i18n;
 pub mod launch;
+pub mod mascot;
 pub mod tmux;
 pub mod ui;
 pub mod update;
