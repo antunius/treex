@@ -84,9 +84,19 @@ pub struct Pane {
     pub state_at: Option<u64>,
     /// What claude last said or asked, one line.
     pub note: String,
+    /// `@treex_name`: name the user gave the agent, empty when none.
+    pub name: String,
 }
 
 impl Pane {
+    /// What the UI calls it: the user's name for it, else `claude 2`.
+    pub fn label(&self) -> String {
+        match self.kind {
+            Some(k) if self.name.is_empty() => k.label(),
+            _ => self.name.clone(),
+        }
+    }
+
     /// For a claude pane: claude is still up, or the user started something again in the
     /// shell it fell back to.
     pub fn running(&self) -> bool {
@@ -94,14 +104,14 @@ impl Pane {
     }
 }
 
-const PANE_FMT: &str = "#{pane_id}\t#{window_id}\t#{@treex_kind}\t#{@treex_path}\t#{@treex_wt}\t#{@treex_agent}\t#{@treex_exited}\t#{@treex_state}\t#{@treex_state_at}\t#{pane_current_command}\t#{host}\t#{@treex_note}\t#{pane_title}";
+const PANE_FMT: &str = "#{pane_id}\t#{window_id}\t#{@treex_kind}\t#{@treex_path}\t#{@treex_wt}\t#{@treex_agent}\t#{@treex_exited}\t#{@treex_state}\t#{@treex_state_at}\t#{pane_current_command}\t#{host}\t#{@treex_note}\t#{@treex_name}\t#{pane_title}";
 
 pub fn parse_panes(text: &str) -> Vec<Pane> {
     text.lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
             // the title is last and may itself hold tabs
-            let mut it = l.splitn(13, '\t');
+            let mut it = l.splitn(14, '\t');
             let mut next = || it.next().unwrap_or("");
             let id = next().to_string();
             let window = next().to_string();
@@ -115,10 +125,11 @@ pub fn parse_panes(text: &str) -> Vec<Pane> {
             let command = next().to_string();
             let host = next().to_string();
             let note = next().to_string();
+            let name = next().to_string();
             let title = next().trim().to_string();
             let short = host.split('.').next().unwrap_or("");
             let title = if title == host || title == short { String::new() } else { title };
-            Pane { id, window, kind, wt_path, wt_name, exited, command, title, state, state_at, note }
+            Pane { id, window, kind, wt_path, wt_name, exited, command, title, state, state_at, note, name }
         })
         .collect()
 }
@@ -293,9 +304,9 @@ mod tests {
     #[test]
     fn parses_panes() {
         let p = parse_panes(concat!(
-            "%1\t@1\ttui\t\t\t\t\t\t\tzsh\tmac.local\t\tmac.local\n",
-            "%5\t@3\tclaude\t/r-wt/a\tfeat-a\t\t\twaiting\t1700000000\tclaude\tmac.local\tBash: ls\t✳ Fix\tlogin\n",
-            "%6\t@5\tclaude\t/r-wt/a\tfeat-a\t3\t1\t\t\tzsh\tmac.local\t\tmac\n",
+            "%1\t@1\ttui\t\t\t\t\t\t\tzsh\tmac.local\t\t\tmac.local\n",
+            "%5\t@3\tclaude\t/r-wt/a\tfeat-a\t\t\twaiting\t1700000000\tclaude\tmac.local\tBash: ls\tapi\t✳ Fix\tlogin\n",
+            "%6\t@5\tclaude\t/r-wt/a\tfeat-a\t3\t1\t\t\tzsh\tmac.local\t\t\tmac\n",
             "%7\t@4\t\t\t\n",
         ));
         assert_eq!(p.len(), 4);
@@ -307,6 +318,8 @@ mod tests {
         assert_eq!(p[1].wt_name, "feat-a");
         assert_eq!(p[1].title, "✳ Fix\tlogin");
         assert_eq!(p[1].note, "Bash: ls");
+        assert_eq!(p[1].label(), "api");
+        assert_eq!(p[2].label(), "claude 3");
         assert_eq!(p[1].state, Some(ClaudeState::Waiting));
         assert_eq!(p[1].state_at, Some(1_700_000_000));
         assert_eq!((p[0].state, p[2].state), (None, None));
@@ -319,7 +332,7 @@ mod tests {
 
     #[test]
     fn exited_agent_counts_as_running_again_when_relaunched() {
-        let mut p = parse_panes("%6\t@5\tclaude\t/a\ta\t2\t1\t\t\t-zsh\th\t\th\n").remove(0);
+        let mut p = parse_panes("%6\t@5\tclaude\t/a\ta\t2\t1\t\t\t-zsh\th\t\t\th\n").remove(0);
         assert!(!p.running());
         p.command = "claude".into();
         assert!(p.running());

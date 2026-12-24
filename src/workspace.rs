@@ -4,7 +4,7 @@
 
 use crate::tmux::{Kind, Pane, Tmux};
 use crate::tr;
-use crate::util::truncate_middle;
+use crate::util::{clean_name, truncate_middle};
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -86,6 +86,31 @@ impl Workspace {
         Ok(kind)
     }
 
+    /// Name an agent; an empty `label` brings the default one back. The name lives on the
+    /// pane, so it survives a restart of claude and goes away with the agent.
+    pub fn rename(&self, path: &Path, kind: Kind, label: &str) -> Result<()> {
+        let pane = self.find_pane(path, kind)?.with_context(|| tr!("pane not found"))?;
+        let label = clean_name(label);
+        if label.is_empty() {
+            self.tmux.unset_pane_option(&pane.id, "@treex_name")?;
+        } else {
+            self.tmux.set_pane_option(&pane.id, "@treex_name", &label)?;
+        }
+        if self.slot()?.is_some_and(|s| s.id == pane.id) {
+            self.publish_current(&pane.id);
+        }
+        Ok(())
+    }
+
+    /// Tell the status bar what the slot shows.
+    fn publish_current(&self, pane: &str) {
+        if let Ok(p) = self.tmux.pane_info(pane) {
+            // tmux expands `#` in the status bar
+            let text = format!("{} · {}", truncate_middle(&p.wt_name, 24), truncate_middle(&p.label(), 24)).replace('#', "##");
+            let _ = self.tmux.set_session_option(&self.session, "@treex_current", &text);
+        }
+    }
+
     /// Kill one pane of a worktree (e.g. an agent).
     pub fn close(&self, path: &Path, kind: Kind) -> Result<()> {
         if let Some(p) = self.find_pane(path, kind)? {
@@ -137,9 +162,7 @@ impl Workspace {
             None => self.tmux.join_right(&id, &self.tui_pane)?,
         }
         self.fit_sidebar();
-        let _ = self
-            .tmux
-            .set_session_option(&self.session, "@treex_current", &format!("{} · {}", truncate_middle(name, 24), kind.label()));
+        self.publish_current(&id);
         Ok(())
     }
 

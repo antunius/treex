@@ -34,6 +34,14 @@ pub fn truncate(s: &str, max: usize) -> String {
     out
 }
 
+/// A name typed by the user, made safe for a tmux pane option: one line, no trailing `;`
+/// (tmux would take it as a command separator), at most 40 chars.
+pub fn clean_name(s: &str) -> String {
+    let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let s: String = s.trim().chars().take(40).collect();
+    s.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).to_string()
+}
+
 /// Compact elapsed time: `12s`, `3m`, `2h`, `4d`.
 pub fn ago(secs: u64) -> String {
     match secs {

@@ -24,6 +24,8 @@ const STATUS_EVERY: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, PartialEq)]
 pub struct Agent {
     pub kind: Kind,
+    /// Name the user gave it, empty when none.
+    pub name: String,
     pub running: bool,
     /// Terminal title claude set (its current task), may be empty.
     pub title: String,
@@ -37,6 +39,11 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// The user's name for it, else `claude 2`.
+    pub fn label(&self) -> String {
+        if self.name.is_empty() { self.kind.label() } else { self.name.clone() }
+    }
+
     /// The hook state, unless claude is no longer running.
     pub fn live_state(&self) -> Option<ClaudeState> {
         if self.running { self.state } else { None }
@@ -106,6 +113,7 @@ pub enum MenuItem {
     Claude,
     Shell,
     NewAgent,
+    RenameAgent,
     CloseAgent,
     Ide,
     Pull,
@@ -122,6 +130,7 @@ impl MenuItem {
             MenuItem::Claude => 'c',
             MenuItem::Shell => 's',
             MenuItem::NewAgent => 'a',
+            MenuItem::RenameAgent => 'e',
             MenuItem::CloseAgent => 'x',
             MenuItem::Ide => 'o',
             MenuItem::Pull => 'p',
@@ -132,17 +141,18 @@ impl MenuItem {
             MenuItem::Delete => 'd',
         }
     }
-    /// `agent` is the agent the claude items act on.
-    pub fn label(self, agent: Kind) -> String {
+    /// `agent` is the name of the agent the claude items act on.
+    pub fn label(self, agent: &str) -> String {
         match self {
-            MenuItem::Claude => tr!("Enter {}", agent.label()),
+            MenuItem::Claude => tr!("Enter {}", agent),
             MenuItem::Shell => tr!("Open shell"),
             MenuItem::NewAgent => tr!("New agent (in parallel)"),
-            MenuItem::CloseAgent => tr!("Close {}", agent.label()),
+            MenuItem::RenameAgent => tr!("Rename {}", agent),
+            MenuItem::CloseAgent => tr!("Close {}", agent),
             MenuItem::Ide => tr!("Open in IDE"),
             MenuItem::Pull => tr!("Pull (origin)"),
             MenuItem::Fetch => tr!("Fetch"),
-            MenuItem::RestartClaude => tr!("Restart {}", agent.label()),
+            MenuItem::RestartClaude => tr!("Restart {}", agent),
             MenuItem::CopyPath => tr!("Copy path"),
             MenuItem::FileManager => tr!("Open in file manager"),
             MenuItem::Delete => tr!("Delete worktree"),
@@ -158,7 +168,7 @@ pub fn menu_items(wt: &Worktree, has_agent: bool) -> Vec<MenuItem> {
     }
     let mut v = vec![Claude, Shell, Ide, NewAgent, RestartClaude];
     if has_agent {
-        v.push(CloseAgent);
+        v.extend([RenameAgent, CloseAgent]);
     }
     v.extend([Pull, Fetch, CopyPath, FileManager]);
     if !wt.is_main {
@@ -230,6 +240,8 @@ pub enum Mode {
     ConfirmDelete { wt: Worktree, risks: Vec<String>, force: bool },
     ConfirmBranch(String),
     ConfirmClose(Worktree, Kind),
+    /// Typing the new name of an agent.
+    Rename { wt: Worktree, agent: Kind, input: String },
     ConfirmQuitAll,
     /// Typing into `App::filter`.
     Filter,
@@ -377,6 +389,21 @@ impl App {
             .unwrap_or(MAIN_AGENT)
     }
 
+    /// True when `x` and `e` have an agent to act on.
+    pub fn has_target_agent(&self) -> bool {
+        let k = self.target_agent();
+        self.selected().is_some_and(|r| !r.wt.prunable && r.agents.iter().any(|a| a.kind == k))
+    }
+
+    fn agent(&self, path: &Path, kind: Kind) -> Option<&Agent> {
+        self.rows.iter().find(|r| r.wt.path == path)?.agents.iter().find(|a| a.kind == kind)
+    }
+
+    /// What to call agent `kind` of worktree `path`.
+    pub fn agent_label(&self, path: &Path, kind: Kind) -> String {
+        self.agent(path, kind).map_or_else(|| kind.label(), Agent::label)
+    }
+
     /// (worktree path, agent) of the selected item, to find it again after the list changes.
     fn selection_key(&self) -> Option<(PathBuf, Option<Kind>)> {
         let agent = match self.selected_entry() {
@@ -434,6 +461,7 @@ impl App {
                     .filter(|x| matches!(x.kind, Some(Kind::Claude(_))))
                     .map(|x| Agent {
                         kind: x.kind.unwrap_or(MAIN_AGENT),
+                        name: x.name.clone(),
                         running: x.running(),
                         title: x.title.clone(),
                         state: x.state,
@@ -502,7 +530,11 @@ impl App {
         });
         let alert = away.first().map_or(String::new(), |(r, a)| {
             let more = if away.len() > 1 { format!(" +{}", away.len() - 1) } else { String::new() };
-            let agent = a.kind.agent().filter(|n| *n > 1).map_or(String::new(), |n| format!(" {n}"));
+            let agent = match a.kind.agent() {
+                _ if !a.name.is_empty() => format!(" · {}", truncate_middle(&a.name, 18)),
+                Some(n) if n > 1 => format!(" {n}"),
+                _ => String::new(),
+            };
             let name = truncate_middle(&r.wt.name(), 18);
             let why = a.live_state().map(ClaudeState::describe).unwrap_or_default();
             let key = tr!("{} goes", self.cfg.jump_key());
@@ -802,7 +834,7 @@ impl App {
     /// Run a menu action on `wt`; the claude ones act on `agent`. Returns the next mode.
     fn run_item(&mut self, item: MenuItem, wt: Worktree, agent: Kind) -> Mode {
         match item {
-            MenuItem::Claude | MenuItem::RestartClaude | MenuItem::CloseAgent => {
+            MenuItem::Claude | MenuItem::RestartClaude | MenuItem::RenameAgent | MenuItem::CloseAgent => {
                 self.select_target(&wt.path, Some(agent))
             }
             _ => self.select_path(&wt.path),
@@ -820,14 +852,12 @@ impl App {
                 }
                 Err(e) => self.error(e),
             },
+            MenuItem::RenameAgent => {
+                let input = self.agent(&wt.path, agent).map(|a| a.name.clone()).unwrap_or_default();
+                return Mode::Rename { wt, agent, input };
+            }
             MenuItem::CloseAgent => {
-                let running = self
-                    .rows
-                    .iter()
-                    .find(|r| r.wt.path == wt.path)
-                    .and_then(|r| r.agents.iter().find(|a| a.kind == agent))
-                    .is_some_and(|a| a.running);
-                if running {
+                if self.agent(&wt.path, agent).is_some_and(|a| a.running) {
                     return Mode::ConfirmClose(wt, agent);
                 }
                 self.close_agent(&wt, agent);
@@ -849,7 +879,7 @@ impl App {
                     self.refresh();
                     self.select_target(&wt.path, Some(agent));
                     self.enter(Some(agent));
-                    self.info(tr!("{} restarted in {}", agent.label(), name));
+                    self.info(tr!("{} restarted in {}", self.agent_label(&wt.path, agent), name));
                 }
                 Err(e) => self.error(e),
             },
@@ -867,7 +897,21 @@ impl App {
         Mode::Normal
     }
 
+    fn rename_agent(&mut self, wt: &Worktree, agent: Kind, name: &str) {
+        match self.ws.rename(&wt.path, agent, name) {
+            Ok(()) => {
+                self.refresh();
+                match self.agent(&wt.path, agent).map(|a| a.name.clone()).filter(|n| !n.is_empty()) {
+                    Some(n) => self.info(tr!("{} is now {}", agent.label(), n)),
+                    None => self.info(tr!("{} has its default name", agent.label())),
+                }
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
     fn close_agent(&mut self, wt: &Worktree, agent: Kind) {
+        let label = self.agent_label(&wt.path, agent);
         match self.ws.close(&wt.path, agent) {
             Ok(()) => {
                 // don't bring the agent back the next time this worktree is shown
@@ -879,7 +923,7 @@ impl App {
                 if self.shown.is_none() {
                     self.pending_show = Some(Instant::now() - SHOW_DEBOUNCE);
                 }
-                self.info(tr!("{} closed in {}", agent.label(), wt.name()));
+                self.info(tr!("{} closed in {}", label, wt.name()));
             }
             Err(e) => self.error(e),
         }
@@ -1066,6 +1110,22 @@ impl App {
                 c if cancels(c) => Mode::Normal,
                 _ => Mode::ConfirmClose(wt, agent),
             },
+            Mode::Rename { wt, agent, mut input } => match key.code {
+                KeyCode::Esc => Mode::Normal,
+                KeyCode::Enter => {
+                    self.rename_agent(&wt, agent, &input);
+                    Mode::Normal
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    Mode::Rename { wt, agent, input }
+                }
+                KeyCode::Char(c) => {
+                    input.push(c);
+                    Mode::Rename { wt, agent, input }
+                }
+                _ => Mode::Rename { wt, agent, input },
+            },
             Mode::ConfirmQuitAll => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('s') => {
                     let _ = self.ws.tmux.kill_session(&self.ws.session);
@@ -1208,6 +1268,8 @@ mod tests {
     fn close_agent_only_offered_when_it_exists() {
         assert!(menu_items(&wt(false, false), true).contains(&MenuItem::CloseAgent));
         assert!(!menu_items(&wt(false, false), false).contains(&MenuItem::CloseAgent));
+        assert!(menu_items(&wt(false, false), true).contains(&MenuItem::RenameAgent));
+        assert!(!menu_items(&wt(false, false), false).contains(&MenuItem::RenameAgent));
         assert!(menu_items(&wt(false, false), false).contains(&MenuItem::NewAgent));
     }
 
@@ -1228,7 +1290,7 @@ mod tests {
         Row {
             wt: wt(false, false),
             status: None,
-            agents: agents.iter().map(|n| Agent { kind: Kind::Claude(*n), running: true, title: String::new(), state: None, state_at: None, note: String::new(), pane: String::new() }).collect(),
+            agents: agents.iter().map(|n| Agent { kind: Kind::Claude(*n), name: String::new(), running: true, title: String::new(), state: None, state_at: None, note: String::new(), pane: String::new() }).collect(),
             shell: false,
         }
     }

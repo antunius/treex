@@ -256,10 +256,24 @@ fn agent_line(agent: &Agent, last: bool, is_shown: bool, unseen: bool, selected:
     let suffix = if is_shown { " ◀" } else { "" };
     let used = 1 + 4 + 2 + n.chars().count() + 1 + suffix.chars().count();
     let why = reason(agent, unseen);
-    let what_style = if why.is_some() { age_style(agent).not_dim() } else { DIM };
-    let what = why.unwrap_or_else(|| if agent.running { agent.title.clone() } else { tr!("exited") });
+    let what_style = if why.is_some() {
+        age_style(agent).not_dim()
+    } else if agent.name.is_empty() {
+        DIM
+    } else {
+        Style::new()
+    };
+    let why = why.or_else(|| (!agent.running).then(|| tr!("exited")));
+    let what = match (agent.name.as_str(), why) {
+        ("", why) => why.unwrap_or_else(|| agent.title.clone()),
+        (name, Some(why)) => format!("{} · {why}", truncate_middle(name, 12)),
+        (name, None) => name.to_string(),
+    };
     let age = state_age(agent).map(ago).unwrap_or_default();
-    let (what, pad) = with_age(what, width.saturating_sub(used), &age);
+    let room = width.saturating_sub(used);
+    // `name · reason` reads better cut at the end than in the middle
+    let what = if agent.name.is_empty() { what } else { truncate(&what, room.saturating_sub(age.chars().count() + 1)) };
+    let (what, pad) = with_age(what, room, &age);
     Line::from(vec![
         Span::styled(branch, DIM),
         state_icon(Some(agent), unseen),
@@ -303,7 +317,7 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect) {
         Entry::Agent(_, k) => row.agents.iter().find(|a| a.kind == k),
         _ => row.lead_agent(),
     };
-    let name = agent.map(|a| a.kind.label()).unwrap_or_else(|| "claude".into());
+    let name = agent.map(|a| truncate_middle(&a.label(), 16)).unwrap_or_else(|| "claude".into());
     let claude_line = match agent {
         None if row.agents.is_empty() => tr!("{}: not started", name),
         None => tr!("{}: exited", name),
@@ -436,7 +450,7 @@ impl Bottom {
 
 fn bottom_lines(app: &App, width: usize, height: u16) -> Bottom {
     match &app.mode {
-        Mode::Normal | Mode::Menu { .. } | Mode::Help => Bottom { title: None, lines: key_hints() },
+        Mode::Normal | Mode::Menu { .. } | Mode::Help => Bottom { title: None, lines: key_hints(app.has_target_agent()) },
         Mode::Filter => input(tr!("filter"), None, &app.filter, tr!("enter keeps · esc clears"), width),
         Mode::NewBranch(text) => input(tr!("new worktree: branch"), None, text, tr!("enter next · esc cancels"), width),
         Mode::NewBase { branch, input: text, branches, sel } => {
@@ -460,11 +474,14 @@ fn bottom_lines(app: &App, width: usize, height: u16) -> Bottom {
             confirm(tr!("delete branch {} too?", b), &[], tr!("y deletes · D forces · esc keeps"), width)
         }
         Mode::ConfirmClose(wt, agent) => confirm(
-            tr!("close {} in {}? it is still running", agent.label(), wt.name()),
+            tr!("close {} in {}? it is still running", app.agent_label(&wt.path, *agent), wt.name()),
             &[],
             tr!("y closes · esc cancels"),
             width,
         ),
+        Mode::Rename { agent, input: text, .. } => {
+            input(tr!("rename {}", agent.label()), None, text, tr!("enter saves · empty resets · esc cancels"), width)
+        }
         Mode::ConfirmQuitAll => {
             let n = app.rows.iter().flat_map(|r| &r.agents).filter(|a| a.running).count();
             let risks = if n > 0 { vec![tr!("claudes that will be closed: {}", n)] } else { Vec::new() };
@@ -484,7 +501,8 @@ fn base_window(options: usize, sel: usize, height: u16) -> (usize, usize) {
     ((sel + 1).saturating_sub(visible), visible)
 }
 
-fn key_hints() -> Vec<Line<'static>> {
+/// `agent`: the selected item has an agent to close or rename.
+fn key_hints(agent: bool) -> Vec<Line<'static>> {
     // (key, label) pairs per line; labels are translated.
     let line = |pairs: &[(&'static str, String)]| {
         let mut spans = Vec::new();
@@ -495,12 +513,16 @@ fn key_hints() -> Vec<Line<'static>> {
         }
         Line::from(spans)
     };
-    vec![
+    let mut lines = vec![
         line(&[("enter", "claude".into()), ("m", tr!("menu")), ("n", tr!("new"))]),
         line(&[("t", tr!("shell")), ("a", tr!("new agent"))]),
         line(&[("w", tr!("next")), ("/", tr!("filter")), ("?", tr!("help"))]),
         line(&[("q", tr!("detach")), ("Q", tr!("quit all"))]),
-    ]
+    ];
+    if agent {
+        lines.insert(2, line(&[("x", tr!("close")), ("e", tr!("rename agent"))]));
+    }
+    lines
 }
 
 fn input(title: String, context: Option<&str>, text: &str, hint: String, width: usize) -> Bottom {
@@ -548,6 +570,7 @@ fn draw_menu(f: &mut Frame, app: &mut App, wt: &crate::git::Worktree, agent: Kin
     let area = Rect::new(screen.x, y, screen.width.min(40), h.min(screen.height));
 
     let inner = area.width.saturating_sub(2) as usize;
+    let name = truncate_middle(&app.agent_label(&wt.path, agent), 14);
     let lines: Vec<Line> = rows
         .iter()
         .map(|row| {
@@ -560,7 +583,7 @@ fn draw_menu(f: &mut Frame, app: &mut App, wt: &crate::git::Worktree, agent: Kin
             Line::from(vec![
                 Span::styled(if selected { "▌" } else { " " }, ACCENT),
                 Span::styled(format!("{}  ", item.key()), ACCENT.bold()),
-                Span::styled(item.label(agent), label),
+                Span::styled(item.label(&name), label),
             ])
         })
         .collect();
@@ -591,6 +614,7 @@ fn draw_help(f: &mut Frame, jump_key: &str) {
         key("m", tr!("actions menu")),
         key("t", tr!("claude / shell")),
         key("a x", tr!("new / close agent")),
+        key("e", tr!("rename agent")),
         key("w", tr!("next waiting")),
         key(jump_key, tr!("same, anywhere")),
         key("/", tr!("filter list")),
@@ -621,6 +645,7 @@ mod tests {
     fn agent(state: ClaudeState, note: &str) -> Agent {
         Agent {
             kind: Kind::Claude(1),
+            name: String::new(),
             running: true,
             title: "✳ Fix login".into(),
             state: Some(state),
@@ -648,6 +673,20 @@ mod tests {
         assert!(line.width() <= 29);
         let line = agent_line(&agent(ClaudeState::Working, ""), false, false, false, false, 30);
         assert!(line.to_string().contains("✳ Fix login"), "{line}");
+        // a name replaces the title and stays next to the reason
+        let named = |state| Agent { name: "api".into(), ..agent(state, "") };
+        let line = agent_line(&named(ClaudeState::Working), false, false, false, false, 30);
+        assert!(line.to_string().contains("1 api") && !line.to_string().contains("Fix"), "{line}");
+        let line = agent_line(&named(ClaudeState::Waiting), false, false, false, false, 30);
+        assert!(line.to_string().contains("api · needs") && line.width() <= 29, "{line}");
+    }
+
+    #[test]
+    fn footer_offers_close_and_rename_only_with_an_agent() {
+        let text = |agent| key_hints(agent).iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(text(true).contains("x close  e rename agent"));
+        assert!(!text(false).contains("rename"));
+        assert!(key_hints(true).iter().all(|l| l.width() <= 30));
     }
 
     #[test]
